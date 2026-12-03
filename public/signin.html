@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#102b2a">
+  <title>Sign in · MOJOMO'S Jobmate</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/signin.mjs"></script>
+</head>
+<body class="signin">
+  <main class="signin-layout">
+    <section class="signin-intro">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">✳</span><span>MOJOMO'S <span class="brand-accent">Jobmate</span></span></div>
+      <h1>Your job search, in one place.</h1>
+      <p>Find openings, review your application queue, and control when Autopilot runs.</p>
+    </section>
+    <section class="panel signin-card" aria-labelledby="signin-heading">
+      <h2 id="signin-heading">Sign in to Jobmate</h2>
+      <p id="signin-description">Checking your local account…</p>
+      <form id="signin-form" method="post" action="/api/session/signin">
+        <label>Workspace password<input type="password" name="password" minlength="12" maxlength="128" required autocomplete="current-password"></label>
+        <label id="signin-confirm" hidden>Confirm password<input type="password" name="confirmation" minlength="12" maxlength="128" autocomplete="new-password" disabled></label>
+        <button type="submit" class="button primary" disabled>Sign in</button>
+      </form>
+      <p id="signin-status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

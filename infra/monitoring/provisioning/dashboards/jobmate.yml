@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: jobmate
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/jobmate-dashboards

@@ -1,0 +1,10 @@
+FROM mcr.microsoft.com/playwright/python:v1.64.1-noble
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY apps/worker/requirements-dry-run.txt .
+RUN python -m pip install --no-cache-dir -r requirements-dry-run.txt
+RUN useradd --system --no-log-init --uid 10001 jobmate
+COPY apps/worker/jobmate_worker ./jobmate_worker
+COPY apps/api/jobmate ./jobmate
+USER 10001
+CMD ["python", "-m", "jobmate_worker.dry_run_worker"]

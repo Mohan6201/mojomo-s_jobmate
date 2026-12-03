@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#102b2a">
+  <meta name="description" content="Find relevant roles, prepare applications and track your progress.">
+  <title>MOJOMO'S Jobmate — Job search workspace</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <a href="#main" class="skip">Skip to content</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">✳</span><span>MOJOMO'S <span class="brand-accent">Jobmate</span></span></a>
+      <p class="nav-label">WORKSPACE</p>
+      <nav aria-label="Workspace">
+        <a href="#overview" data-tab="overview"><span aria-hidden="true">⊞</span> Overview</a>
+        <a href="#automation" data-tab="automation"><span aria-hidden="true">✳</span> Autopilot</a>
+        <a href="#discover" data-tab="discover"><span aria-hidden="true">⌕</span> Discover jobs</a>
+        <a href="#queue" data-tab="queue"><span aria-hidden="true">◷</span> Review queue</a>
+        <a href="#pipeline" data-tab="pipeline"><span aria-hidden="true">▥</span> Applications</a>
+        <a href="#activity" data-tab="activity"><span aria-hidden="true">≡</span> Results</a>
+        <a href="#updates" data-tab="updates"><span aria-hidden="true">◉</span> Updates</a>
+        <a href="#outreach" data-tab="outreach"><span aria-hidden="true">✉</span> Outreach</a>
+      </nav>
+      <p class="nav-label secondary">WORKSPACE SETUP</p>
+      <nav aria-label="Preferences">
+        <a href="#profile" data-tab="profile"><span aria-hidden="true">◎</span> Search profile</a>
+        <a href="#sources" data-tab="sources"><span aria-hidden="true">≋</span> Job sources</a>
+      </nav>
+      <nav aria-label="Account"><a href="#settings" data-tab="settings"><span aria-hidden="true">⚙</span> Settings</a></nav>
+      <div class="sidebar-foot"><span class="local-dot"></span> Local workspace</div>
+    </aside>
+    <main id="main" tabindex="-1">
+      <header class="topbar">
+        <span id="section-name">Overview</span>
+        <div class="top-actions"><button class="button outline" data-action="add">＋ Add a job</button><a class="avatar" href="#settings" aria-label="Account settings" id="avatar">MJ</a></div>
+      </header>
+      <div class="content" id="view"></div>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="notice" class="notice" role="status"></div>
+</body>
+</html>

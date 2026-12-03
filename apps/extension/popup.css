@@ -1,0 +1,28 @@
+body {
+  color: #172d2f;
+  background: #eff4f0;
+  font: 14px system-ui, sans-serif;
+  margin: 0;
+  min-width: 280px;
+}
+main { display: grid; gap: .7rem; padding: 1rem; }
+h1 { font-size: 1.15rem; margin: 0; }
+p { margin: 0; overflow-wrap: anywhere; line-height: 1.5; }
+button {
+  border: 0;
+  border-radius: .45rem;
+  background: #13564c;
+  color: white;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 650;
+  padding: .65rem;
+}
+a { color: #13564c; text-underline-offset: .15em; }
+:focus-visible { outline: 2px solid #ac641e; outline-offset: 3px; }
+
+#autofill { border-top: 1px solid #c3d2c7; padding-top: .65rem; }
+#autofill > label, #review-fields label { display: block; margin: .2rem 0 .45rem; }
+#answers { box-sizing: border-box; width: 100%; margin-bottom: .4rem; font: inherit; }
+#fill-status { margin-top: .45rem; }
+#fill { margin-top: .45rem; }

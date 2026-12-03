@@ -1,0 +1,125 @@
+name: mojomo-jobmate
+
+x-api: &api
+  image: mojomo-jobmate-api:local
+  build:
+    context: .
+    dockerfile: apps/api/Dockerfile
+  environment:
+    PGHOST: postgres
+    PGDATABASE: jobmate
+    PGUSER: jobmate
+    PGPASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD in .env}
+    JOBMATE_ORIGIN: ${JOBMATE_ORIGIN:-http://127.0.0.1:${JOBMATE_API_PORT:-18080}}
+  read_only: true
+  tmpfs:
+    - /tmp:size=32m
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.1-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: jobmate
+      POSTGRES_USER: jobmate
+      POSTGRES_PASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jobmate -d jobmate"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    profiles: ["ingestion"]
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  worker:
+    <<: *api
+    profiles: ["ingestion"]
+    image: mojomo-jobmate-worker:local
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    environment:
+      PGHOST: postgres
+      PGDATABASE: jobmate
+      PGUSER: jobmate
+      PGPASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD in .env}
+      REDIS_URL: redis://redis:6379/0
+      JOBMATE_INGESTION_CONTACT: ${JOBMATE_INGESTION_CONTACT:-}
+      JOBMATE_HTTPS_PROXY: ${JOBMATE_HTTPS_PROXY:-}
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  dry-run:
+    <<: *api
+    profiles: ["application-preview"]
+    image: mojomo-jobmate-dry-run:local
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile.dry-run
+    environment:
+      PGHOST: postgres
+      PGDATABASE: jobmate
+      PGUSER: jobmate
+      PGPASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD in .env}
+    tmpfs:
+      - /tmp:size=256m
+    shm_size: 128m
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  migrate:
+    <<: *api
+    command: ["python", "-m", "jobmate.cli", "migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *api
+    environment:
+      PGHOST: postgres
+      PGDATABASE: jobmate
+      PGUSER: jobmate
+      PGPASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD in .env}
+      JOBMATE_ORIGIN: ${JOBMATE_ORIGIN:-http://127.0.0.1:${JOBMATE_API_PORT:-18080}}
+      JOBMATE_GOOGLE_CLIENT_ID: ${JOBMATE_GOOGLE_CLIENT_ID:-}
+      JOBMATE_GOOGLE_CLIENT_SECRET: ${JOBMATE_GOOGLE_CLIENT_SECRET:-}
+      JOBMATE_GOOGLE_OWNER_EMAIL: ${JOBMATE_GOOGLE_OWNER_EMAIL:-}
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${JOBMATE_API_PORT:-18080}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  postgres-data:
+  redis-data:

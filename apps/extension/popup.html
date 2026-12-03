@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Jobmate Companion</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Jobmate Companion</h1>
+      <p id="status" role="status">Checking this tab…</p>
+      <button id="review" type="button" hidden>Review in Jobmate</button>
+      <button id="confirmation" type="button" hidden>Check confirmation</button>
+      <section id="autofill" hidden>
+        <label for="answers">Paste approved answers</label>
+        <textarea id="answers" rows="2" maxlength="256000"></textarea>
+        <button id="preview" type="button">Review autofill</button>
+        <div id="review-fields"></div>
+        <p id="fill-status" role="status"></p>
+        <button id="fill" type="button" hidden>Fill selected fields</button>
+      </section>
+      <a href="http://127.0.0.1:18080/workspace/" target="_blank" rel="noreferrer">Open workspace</a>
+    </main>
+  </body>
+</html>

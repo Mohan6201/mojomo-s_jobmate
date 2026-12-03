@@ -1,0 +1,60 @@
+services:
+  metrics:
+    image: mojomo-jobmate-api:local
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: ["uvicorn", "jobmate.metrics:app", "--host", "0.0.0.0", "--port", "9100", "--no-access-log", "--no-proxy-headers"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: jobmate
+      PGUSER: jobmate
+      PGPASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD}
+      PGOPTIONS: "-c statement_timeout=4500 -c default_transaction_read_only=on"
+    networks: [default, metrics-scrape]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=7d", "--storage.tsdb.retention.size=512MB"]
+    networks: [metrics-scrape, grafana-data]
+    volumes:
+      - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${JOBMATE_GRAFANA_PASSWORD:?Set JOBMATE_GRAFANA_PASSWORD in the environment file}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    networks: [grafana-data, grafana-access]
+    ports:
+      - "127.0.0.1:13000:3000"
+    volumes:
+      - grafana-state:/var/lib/grafana
+      - ./infra/monitoring/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/monitoring/dashboards:/var/lib/jobmate-dashboards:ro
+    restart: unless-stopped
+
+networks:
+  metrics-scrape:
+    internal: true
+  grafana-data:
+    internal: true
+  grafana-access:
+
+volumes:
+  prometheus-data:
+  grafana-state:

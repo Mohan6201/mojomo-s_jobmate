@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Jobmate Companion",
+  "version": "0.3.0",
+  "description": "Review and save an employer job posting in your local Jobmate workspace.",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_title": "Jobmate Companion",
+    "default_popup": "popup.html"
+  }
+}

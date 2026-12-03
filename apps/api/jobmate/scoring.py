@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+from collections import Counter
+from decimal import Decimal
+import hashlib
+import math
+import re
+
+from .locations import geography_match
+from .roles import matching_targets
+
+ALGORITHM = "match-v3:hashed-token-bigrams-1024-v1"
+WEIGHTS = {"embedding": 25, "skills": 25, "title": 15, "experience": 15,
+           "location": 15, "salary": 5}
+WORD = re.compile(r"[a-z0-9]+(?:[+#]+)?", re.I)
+STOP = set("a an and are as at be for from in is it of on or that the to with you your".split())
+SKILLS = ("Ansible", "AWS", "Azure", "Bash", "CloudFormation", "CloudWatch", "Docker",
+          "ECS", "EKS", "Git", "GitHub Actions", "Golang", "Grafana", "Helm", "Java",
+          "Jenkins", "Kubernetes", "Linux", "MySQL", "PostgreSQL", "Prometheus", "Python",
+          "Redis", "SonarQube", "Terraform", "Trivy", "Windows Server")
+ALIASES = {
+    "amazon web services": "aws", "k8s": "kubernetes", "postgres": "postgresql",
+    "go language": "golang", "site reliability engineer": "sre", "india remote": "india",
+    "remote india": "india", "united states": "usa",
+}
+LEVELS = {"intern": 0, "junior": 1, "associate": 1, "mid": 2,
+          "senior": 3, "staff": 4, "principal": 5, "lead": 4}
+YEARS = r"(\d{1,2}(?:\.\d{1,2})?)"
+POSTING_YEARS = re.compile(
+    rf"(?m)(?:^|[•.!?;:]\s*|\b(?:minimum(?: of)?|at least|must have)\s+)"
+    rf"{YEARS}(?:\s*[-–]\s*\d{{1,2}}(?:\.\d{{1,2}})?)?\+?\s+years?\s+(?:of\s+)?"
+    r"(?:[a-z]+[ -]){0,5}experience\b", re.I)
+VERIFIED_YEARS = re.compile(rf"^{YEARS}\s*(?:years?)?$", re.I)
+MONEY = re.compile(
+    r"\b(INR|USD|EUR|GBP|CAD|AUD|SGD)\s+(\d[\d,]{0,14}(?:\.\d{1,2})?)"
+    r"(?:\s*[-–]\s*(?:\1\s+)?(\d[\d,]{0,14}(?:\.\d{1,2})?))?"
+    r"\s*(?:per\s+(?:year|annum)|/\s*(?:year|yr)|annual(?:ly)?|p\.a\.)(?!\w)", re.I)
+
+
+def phrase(value):
+    normalized = " ".join(WORD.findall(value.casefold()))
+    return ALIASES.get(normalized, normalized)
+
+
+def contains(text, part):
+    return bool(part) and f" {part} " in f" {text} "
+
+
+def tokens(value):
+    return [token for token in WORD.findall(value.lower()) if token not in STOP]
+
+
+def vector(text):
+    words = tokens(text)[:2500]
+    values = Counter(words)
+    values.update(f"{a} {b}" for a, b in zip(words, words[1:]))
+    result = Counter()
+    for term, frequency in values.items():
+        key = hashlib.blake2b(term.encode(), digest_size=4).digest()
+        slot = int.from_bytes(key, "little") % 1024
+        result[slot] += (1 if key[-1] % 2 == 0 else -1) * (1 + math.log(frequency))
+    return result
+
+
+def cosine(left, right):
+    magnitude = math.sqrt(sum(v * v for v in left.values()) * sum(v * v for v in right.values()))
+    return max(0., min(1., sum(v * right[k] for k, v in left.items()) / magnitude)) if magnitude else None
+
+
+def component(name, value, evidence):
+    return {"weight": WEIGHTS[name], "value": None if value is None else round(value, 4),
+            "evidence": evidence, "confidence": "unavailable" if value is None else
+            ("estimate" if name in {"embedding", "skills", "title"} else "explicit")}
+
+
+def skill_component(profile, description):
+    approved = {}
+    for fact in profile:
+        if fact["kind"] == "skill":
+            for skill in re.split(r"[,;|•]", fact["value"]):
+                if key := phrase(skill):
+                    approved.setdefault(key, skill.strip())
+    catalog = {phrase(skill): skill for skill in SKILLS}
+    catalog.update(approved)
+    text = phrase(description)
+    recognized = {
+        key for key in catalog if contains(text, key) or any(
+            alias_target == key and contains(text, alias) for alias, alias_target in ALIASES.items())
+    }
+    matched = sorted(recognized & approved.keys())
+    missing = sorted(recognized - approved.keys())
+    evidence = {"matched_approved": [approved[key] for key in matched],
+                "mentioned_without_approval": [catalog[key] for key in missing]}
+    return component("skills", len(matched) / len(recognized) if recognized else None, evidence)
+
+
+def title_component(title, preferences):
+    target_roles = preferences.get("target_roles", [])
+    if not target_roles:
+        return component("title", None, {"title": title})
+    job_words = set(tokens(phrase(title)))
+    job_levels = sorted(LEVELS[word] for word in job_words if word in LEVELS)
+    job_role = job_words - LEVELS.keys()
+    matched_roles = matching_targets(title, target_roles)
+    best = (-1, "")
+    for role in target_roles:
+        wanted = set(tokens(phrase(role)))
+        levels = sorted(LEVELS[word] for word in wanted if word in LEVELS)
+        wanted -= LEVELS.keys()
+        similarity = len(wanted & job_role) / len(wanted | job_role) if wanted | job_role else 0.
+        similarity = max(.85, similarity) if role in matched_roles else min(.4, similarity)
+        if levels and job_levels:
+            similarity *= max(.4, 1. - .2 * abs(levels[-1] - job_levels[-1]))
+        if similarity > best[0]:
+            best = (similarity, role)
+    return component("title", best[0], {"title": title, "closest_target": best[1],
+                                        "matched_roles": matched_roles})
+
+
+def location_component(job, preferences):
+    offered = job["locations"]
+    workplace = job["workplace"]
+    wanted = preferences.get("locations", [])
+    modes = preferences.get("work_modes", [])
+    if not workplace and any("remote" in tokens(value) for value in offered):
+        workplace = "remote"
+    mode_check = workplace in modes if modes and workplace else None
+    geographic_check = geography_match(offered, wanted, workplace)
+    checks = [value for value in (mode_check, geographic_check) if value is not None]
+    incomplete = bool(modes and mode_check is None or wanted and geographic_check is None)
+    score = 0. if False in checks else 1. if checks and not incomplete else None
+    evidence = {"locations": offered, "workplace": workplace, "preferred_locations": wanted,
+                "preferred_modes": modes, "geography_matched": geographic_check, "mode_matched": mode_check}
+    priorities = preferences.get("location_priorities", [])
+    if priorities:
+        outcomes = []
+        for rank, pair in enumerate(priorities, 1):
+            geo = geography_match(offered, [pair["location"]], workplace)
+            mode = workplace == pair["mode"] if workplace else None
+            if geo is True and mode is True:
+                evidence.update(priority=rank, preferred_pair=pair, geography_matched=True, mode_matched=True)
+                return component("location", 1., evidence)
+            outcomes.append(False if False in (geo, mode) else None)
+        score = None if None in outcomes else 0.
+        evidence.update(priority=None, geography_matched=None, mode_matched=None)
+    return component("location", score, evidence)
+
+
+def experience_component(profile, description):
+    confirmed = []
+    for fact in profile:
+        if fact["kind"] in {"experience_years", "experience"}:
+            if match := VERIFIED_YEARS.fullmatch(fact["value"].strip()):
+                confirmed.append(Decimal(match[1]))
+    candidates = {Decimal(match[1]) for match in POSTING_YEARS.finditer(description)}
+    have = confirmed[0] if len(set(confirmed)) == 1 else None
+    required = next(iter(candidates)) if len(candidates) == 1 else None
+    score = min(1., float(have / required)) if have is not None and required and required > 0 else None
+    evidence = {"confirmed_years": float(have) if have is not None else None,
+                "posting_minimum_years": float(required) if required is not None else None}
+    return component("experience", score, evidence)
+
+
+def salary_component(description, preferences):
+    floor = preferences.get("minimum_salary")
+    choices = set()
+    for match in MONEY.finditer(description):
+        lower = Decimal(match[2].replace(",", ""))
+        upper = Decimal((match[3] or match[2]).replace(",", ""))
+        if lower > 0 and upper >= lower:
+            choices.add((match[1].upper(), lower, upper))
+    score = None
+    evidence = {"preference": floor}
+    if len(choices) == 1:
+        currency, lower, upper = next(iter(choices))
+        evidence.update(currency=currency, annual_min=float(lower), annual_max=float(upper))
+        if floor and currency == floor["currency"]:
+            score = 1. if lower >= floor["annual_amount"] else (
+                0. if upper < floor["annual_amount"] else .5)
+    return component("salary", score, evidence)
+
+
+def score_job(profile, preferences, job):
+    # Only approved, non-contact facts enter the local encoder.
+    profile_text = " ".join(fact["value"] for fact in profile if fact["kind"] in {"skill", "experience", "education"})
+    job_text = job["title"] + " " + job["description"]
+    components = {
+        "embedding": component("embedding", cosine(vector(profile_text), vector(job_text)),
+                               {"encoder": "hashed-token-bigrams-1024-v1"}),
+        "skills": skill_component(profile, job_text),
+        "title": title_component(job["title"], preferences),
+        "experience": experience_component(profile, job["description"]),
+        "location": location_component(job, preferences),
+        "salary": salary_component(job["description"], preferences),
+    }
+    known = [item for item in components.values() if item["value"] is not None]
+    coverage = sum(item["weight"] for item in known)
+    score = round(100 * sum(item["value"] * item["weight"] for item in known) / coverage) if coverage else None
+    blockers = []
+    if components["location"]["value"] == 0:
+        blockers.append("location_or_work_mode_conflict")
+    if components["salary"]["value"] == 0:
+        blockers.append("published_salary_below_minimum")
+    countries = {item["country"] for item in preferences.get("work_authorization", [])
+                 if item["status"] == "requires_sponsorship"}
+    locations = {phrase(value) for value in job["locations"]}
+    if countries and re.search(r"\b(?:no visa sponsorship|(?:we )?(?:do not|cannot) (?:offer|provide|sponsor) (?:visa )?sponsorship)\b",
+                               job["description"], re.I):
+        if "US" in countries and any(contains(place, "usa") or contains(place, "united states") for place in locations):
+            blockers.append("explicit_us_sponsorship_conflict")
+        if "IN" in countries and any(contains(place, "india") for place in locations):
+            blockers.append("explicit_india_sponsorship_conflict")
+    matched = components["skills"]["evidence"]["matched_approved"]
+    rationale = (f"Approved skills found: {', '.join(matched)[:250]}." if matched
+                 else "No approved skill overlap was verified.")
+    unknown = [name for name, item in components.items() if item["value"] is None]
+    if unknown:
+        rationale += " Unverified criteria: " + ", ".join(unknown) + "."
+    if blockers:
+        rationale += " Review blockers: " + ", ".join(blockers) + "."
+    return {"score": score, "coverage": coverage, "components": components,
+            "blockers": blockers, "rationale": rationale}

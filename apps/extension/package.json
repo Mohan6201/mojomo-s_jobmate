@@ -1,0 +1,13 @@
+{
+  "name": "mojomo-jobmate-companion",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc && node build.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.9",
+    "typescript": "5.9.3"
+  }
+}

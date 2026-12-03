@@ -1,0 +1,160 @@
+{
+  "uid": "jobmate-operations",
+  "title": "Jobmate Operations",
+  "schemaVersion": 39,
+  "editable": false,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Ingestion boards",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jobmate-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "jobmate_ingestion_boards",
+          "legendFormat": "Attempted",
+          "refId": "A"
+        },
+        {
+          "expr": "jobmate_ingestion_failing_boards",
+          "legendFormat": "Failing",
+          "refId": "B"
+        },
+        {
+          "expr": "jobmate_ingestion_never_succeeded_boards",
+          "legendFormat": "Never succeeded",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Active and scored jobs",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jobmate-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "jobmate_active_jobs",
+          "legendFormat": "Active",
+          "refId": "A"
+        },
+        {
+          "expr": "jobmate_scored_active_jobs",
+          "legendFormat": "Scored",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Application previews by state",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jobmate-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "jobmate_application_previews",
+          "legendFormat": "{{state}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Recorded employer receipts",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jobmate-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "jobmate_application_receipts",
+          "legendFormat": "Receipts",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Preview pause",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jobmate-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "jobmate_application_previews_paused",
+          "legendFormat": "Paused (1)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Metrics scrape status",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "jobmate-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "expr": "up{job=\"jobmate\"}",
+          "legendFormat": "Up (1)",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+	admin off
+}
+
+{$JOBMATE_DOMAIN} {
+	reverse_proxy api:8000
+}
+
+http://127.0.0.1:8081 {
+	bind 127.0.0.1
+	reverse_proxy /healthz api:8000
+}

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Jobmate</title>
+  <link rel="stylesheet" href="/auth/login.css">
+  <script src="/auth/login.js" defer></script>
+</head>
+<body>
+  <main>
+    <section class="welcome" aria-labelledby="welcome-title">
+      <a class="brand" href="/" aria-label="Jobmate home"><span aria-hidden="true">J</span> Jobmate</a>
+      <h2 id="welcome-title">Track every opening in one place</h2>
+      <ul><li>Review matches and evidence</li><li>Prepare application answers</li><li>Track employer receipts</li></ul>
+    </section>
+    <section class="card" aria-labelledby="title">
+      <h1 id="title">Sign in</h1>
+      <p id="notice" role="status" aria-live="polite"></p>
+      <div id="guest" hidden>
+        <button id="google" type="button" class="secondary" hidden>Continue with Google</button>
+        <form id="login">
+          <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
+          <label for="login-password">Password</label>
+          <div class="password-row">
+            <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+            <button id="password-visibility" type="button" class="secondary" aria-controls="login-password" aria-pressed="false">Show</button>
+          </div>
+          <button type="submit">Sign in</button>
+        </form>
+        <button id="show-setup" class="text-button" type="button" hidden>Create owner account</button>
+      </div>
+      <div id="setup" hidden>
+        <p>Enter the one-time setup code issued for your email.</p>
+        <form id="setup-form">
+          <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
+          <label>Setup code <input name="setup_token" autocomplete="off" spellcheck="false" required minlength="43" maxlength="43"></label>
+          <label>Password <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+          <label>Confirm password <input name="confirmation" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
+          <button type="submit">Create account</button>
+        </form>
+        <button id="back" class="text-button" type="button">Back to sign in</button>
+      </div>
+      <div id="signed-in" hidden>
+        <p id="owner-email" class="account-email"></p>
+        <p id="auth-methods"></p>
+        <p><a class="workspace-link" id="workspace-link" href="/workspace/">Open Jobmate workspace</a></p>
+        <a id="local-docs" href="/docs" hidden>Open API workspace</a>
+        <p id="connect-hint" hidden>Sign out and sign in with your password again to connect Google.</p>
+        <button id="link" type="button" class="secondary" hidden>Connect Google</button>
+        <details class="session-panel"><summary>Session controls</summary>
+          <p>Sign out other browsers and devices. This browser stays signed in.</p>
+          <button id="logout-others" type="button" class="secondary">Sign out other sessions</button>
+        </details>
+        <button id="logout" type="button" class="text-button">Sign out</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
