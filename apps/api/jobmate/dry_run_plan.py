@@ -26,6 +26,7 @@ TOTAL_EXPERIENCE_LABELS = {
     "total experience years",
     "total experience in years",
     "total years of experience",
+    "total years of work experience",
     "total years of professional work experience",
     "years of professional work experience",
     "years of professional experience",
@@ -199,22 +200,29 @@ def _normalized_authorizations(prefs: dict, target_country: str) -> list[dict]:
     return entries
 
 
-def _prior_employer_proposal(lower: str, options: list[str], confirmed_employers: set[str], job: dict | None) -> str | None:
+def _prior_employer_proposal(lower: str, options: list[str], confirmed_employers: set[str], job: dict | None, field_type: str = "select") -> str | None:
     if not confirmed_employers:
         return None
     if not re.search(
-        r"\b(?:ever\s+worked|previously\s+worked|worked\s+(?:at|for)|former\s+(?:employee|worker)|current\s+or\s+former\s+employee)\b",
+        r"\b(?:ever\s+worked|previously\s+worked|worked\s+(?:at|for)|worked\s+(?:in\s+the\s+past|before).*?\b(?:for|at)\b|employed\s+(?:by|at)|former\s+(?:employee|worker)|current\s+or\s+former\s+employee|consulted\s+for)\b",
         lower,
     ):
         return None
     match = re.search(
-        r"(?:worked\s+(?:at|for)|employed\s+(?:by|at)|employee\s+(?:of|at))\s+([a-z0-9 &.,'-]{2,60}?)(?:\s+(?:before|previously|in the past|now|currently)|\?|$)",
+        r"(?:worked\s+(?:at|for)|consulted\s+for|contractor\s+or\s+consultant\s+for|employed\s+(?:by|at)|employee\s+(?:of|at))\s+([a-z0-9 &.,'-]{2,60}?)(?:\s+(?:before|previously|in the past|now|currently|or any)|\?|,|$)",
         lower,
     )
-    target = _clean_org_token(match.group(1) if match else (job or {}).get("company") or "")
-    if not target:
+    target = _clean_org_token(match.group(1) if match else "")
+    job_company = _clean_org_token((job or {}).get("company") or "")
+    candidates = [t for t in (target, job_company) if t]
+    if not candidates:
         return None
-    worked_there = any(target == emp or target in emp.split() or emp in target.split() for emp in confirmed_employers)
+    worked_there = any(
+        any(cand == emp or cand in emp.split() or emp in cand.split() for emp in confirmed_employers)
+        for cand in candidates
+    )
+    if field_type in {"text", "textarea"}:
+        return "Yes" if worked_there else "No"
     return match_option(options, "yes" if worked_there else "no")
 
 
@@ -349,9 +357,27 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
             })
             continue
 
+        if field["type"] == "textarea" and any(w in lower for w in ("resume/cv", "resume", "résumé", "curriculum vitae")) and resume_meta.get("has_file"):
+            result.append({
+                "id": str(index),
+                "label": label or "Resume / CV",
+                "type": "textarea",
+                "required": False,
+                "section": "resume",
+                "source": "uploaded_resume",
+                "proposal": f"See attached PDF résumé ({resume_meta.get('filename') or 'Resume.pdf'}).",
+            })
+            continue
+
         kind = PROFILE_LABELS.get(lower)
         if not kind:
-            if "location" in lower and "city" in lower:
+            if "linkedin" in lower:
+                kind = "linkedin"
+            elif "github" in lower:
+                kind = "github"
+            elif "portfolio" in lower or "personal website" in lower:
+                kind = "website"
+            elif "location" in lower and "city" in lower:
                 kind = "city"
             elif "country of residence" in lower or lower == "country":
                 kind = "country"
@@ -387,7 +413,7 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
         if proposed is None and prefs.get("reuse_answers") and answer_key and field["type"] in {"text", "textarea"}:
             proposed = prefs.get(answer_key, "").strip() or None
             source_kind = "saved_preference"
-        elif proposed is None and prefs.get("notice_days") is not None and any(w in lower for w in ("notice", "how soon can you start", "earliest start", "availability to join")) and field["type"] in {"text", "number", "select", "radio"}:
+        elif proposed is None and prefs.get("notice_days") is not None and any(w in lower for w in ("notice", "how soon can you start", "earliest start", "availability to join")) and field["type"] in {"text", "number", "textarea", "select", "radio"}:
             n_days = int(prefs["notice_days"])
             if field["type"] in {"select", "radio"} and options:
                 candidates = ("Immediate", "Immediately", "0 days", "Available now") if n_days == 0 else (f"{n_days} days", "1 month" if n_days <= 30 else "2 months" if n_days <= 60 else "3 months")
@@ -396,16 +422,16 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
                     if proposed is not None:
                         break
             else:
-                proposed = "Immediate" if (n_days == 0 and field["type"] == "text") else str(n_days)
+                proposed = "Immediate joiner (0 days notice)" if (n_days == 0 and field["type"] == "textarea") else ("Immediate" if (n_days == 0 and field["type"] == "text") else str(n_days))
             if proposed is not None:
                 source_kind = "saved_preference"
-        elif proposed is None and any(w in lower for w in ("expected salary", "expected ctc", "desired salary", "desired compensation", "salary expectation", "target compensation")) and (prefs.get("expected_salary") or prefs.get("minimum_salary")) and field["type"] in {"text", "number"}:
+        elif proposed is None and any(w in lower for w in ("expected salary", "expected ctc", "desired salary", "desired compensation", "salary expectation", "target compensation")) and (prefs.get("expected_salary") or prefs.get("minimum_salary")) and field["type"] in {"text", "number", "textarea"}:
             sal = prefs.get("expected_salary") or prefs.get("minimum_salary")
             amt = sal.get("amount") if sal.get("amount") is not None else sal.get("annual_amount")
             if amt is not None:
                 proposed = str(amt) if field["type"] == "number" else f"{amt} {sal.get('currency', 'INR')}/{sal.get('period', 'year')}".strip()
                 source_kind = "saved_preference"
-        elif proposed is None and any(w in lower for w in ("current salary", "current ctc", "present ctc")) and prefs.get("current_salary") and field["type"] in {"text", "number"}:
+        elif proposed is None and any(w in lower for w in ("current salary", "current ctc", "present ctc", "current compensation")) and prefs.get("current_salary") and field["type"] in {"text", "number", "textarea"}:
             sal = prefs["current_salary"]
             amt = sal.get("amount") if sal.get("amount") is not None else sal.get("annual_amount")
             if amt is not None:
@@ -413,10 +439,31 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
                 source_kind = "saved_preference"
         elif (field["type"] == "number" and label_words in TOTAL_EXPERIENCE_LABELS) or (
             field["type"] in {"number", "text"}
-            and any(phrase in label_words for phrase in ("total years of professional work experience", "years of professional work experience", "total years of experience"))
+            and (
+                label_words in TOTAL_EXPERIENCE_LABELS
+                or any(phrase in label_words for phrase in ("total years of professional work experience", "years of professional work experience", "total years of experience", "total years of work experience"))
+            )
         ):
             source_kind = "experience_years"
             proposed, adjustment = experience_proposal(values.get("experience_years"), field)
+        elif proposed is None and field["type"] in {"text", "textarea"} and ("time zone" in lower or "timezone" in lower) and (values.get("country") or target_country == "IN"):
+            cand_country = values.get("country") or ("India" if target_country == "IN" else "")
+            if cand_country.casefold() == "india":
+                proposed = "India (IST, UTC+05:30)"
+                source_kind = "profile_details"
+        elif proposed is None and field["type"] in {"text", "textarea"} and (any(w in lower for w in ("sponsor", "work permit", "right to work support")) or ("visa" in lower and any(w in lower for w in ("require", "need", "support", "employment", "future")))):
+            asks_future = "future" in lower or "later" in lower
+            for auth in auth_list:
+                now_val = auth.get("sponsorship_now")
+                later_val = auth.get("sponsorship_later")
+                if now_val == "yes" or (asks_future and later_val == "yes"):
+                    proposed = "Yes"
+                    source_kind = "saved_preference"
+                    break
+                if now_val == "no" and (not asks_future or later_val in {"no", "not_sure"}):
+                    proposed = "No"
+                    source_kind = "saved_preference"
+                    break
         elif proposed is None and field["type"] in {"select", "radio", "checkbox"} and options:
             if any(w in lower for w in ("authorized to work", "legally authorized", "eligible to work", "legal right to work", "right to work in the country")):
                 for auth in auth_list:
@@ -446,6 +493,13 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
             elif "relocat" in lower and prefs.get("open_to_relocate") in {True, False}:
                 proposed = match_option(options, "yes" if prefs["open_to_relocate"] else "no")
                 source_kind = "saved_preference"
+            elif any(w in lower for w in ("are you based in", "are you located in")) and values.get("country"):
+                cand_c = values["country"].casefold()
+                listed = any(tok in lower for tok in ("india", cand_c))
+                matched_no = match_option(options, "yes" if listed else "no")
+                if matched_no is not None:
+                    proposed = matched_no
+                    source_kind = "profile_details"
             elif any(w in lower for w in ("stay up to date", "receive alerts", "similar jobs", "talent community", "marketing communications", "newsletter")):
                 opt_no = match_option(options, "no")
                 if opt_no is not None:
@@ -463,13 +517,18 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
                 proposed = options[0]
                 source_kind = "saved_preference"
             else:
-                prior_ans = _prior_employer_proposal(lower, options, confirmed_employers, job)
+                prior_ans = _prior_employer_proposal(lower, options, confirmed_employers, job, field["type"])
                 if prior_ans is not None:
                     proposed = prior_ans
                     source_kind = "profile_details"
-        elif proposed is None and field["type"] in {"text", "textarea"} and any(w in lower for w in ("how did you hear", "how did you learn", "where did you hear")):
-            proposed = (prefs.get("discovery_answer") or "").strip() or "Company Careers Page"
-            source_kind = "saved_preference"
+        elif proposed is None and field["type"] in {"text", "textarea"}:
+            prior_text = _prior_employer_proposal(lower, options, confirmed_employers, job, field["type"])
+            if prior_text is not None:
+                proposed = prior_text
+                source_kind = "profile_details"
+            elif any(w in lower for w in ("how did you hear", "how did you learn", "where did you hear")):
+                proposed = (prefs.get("discovery_answer") or "").strip() or "Company Careers Page"
+                source_kind = "saved_preference"
 
         resolved_source = source_kind if proposed is not None else None
         entry = {
@@ -501,6 +560,23 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
             pass
 
     return result
+
+
+def find_missing_required_fields(fields, answers) -> list[dict]:
+    """Return required or unresolved fields blocking autopilot approval for grouped unblocking UI."""
+    missing = []
+    for idx, field in enumerate(fields or []):
+        fid = str(field.get("id") or idx + 1)
+        val = ((answers or {}).get(fid) or "").strip()
+        ftype = field.get("type") or "text"
+        if ftype in {"file", "password", "hidden"}:
+            continue
+        src = field.get("source")
+        if src == "handoff_required" or (src == "ai_copilot" and field.get("required")):
+            missing.append(field)
+        elif field.get("required") and not val:
+            missing.append(field)
+    return missing
 
 
 def is_autopilot_eligible(fields, answers) -> tuple[bool, str]:

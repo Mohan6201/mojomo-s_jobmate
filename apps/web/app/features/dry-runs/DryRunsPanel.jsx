@@ -63,7 +63,7 @@ function inferSection(field) {
   return 'screening';
 }
 
-export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, openPanel }) {
+export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, openPanel, openWatch }) {
   const list = useLiveResource('/api/dry-runs?limit=100', {
     key: 'runs',
     scopes: ['application_dry_runs', 'jobs', 'tracked_applications', 'worker_telemetry'],
@@ -275,6 +275,11 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
           <button type="button" className="secondary" disabled={busy} onClick={() => act(async () => setRun(await request(base)))}>
             Refresh
           </button>
+          {run && !run.error && openWatch && (
+            <ActionButton size="sm" variant="primary" type="button" onClick={() => openWatch(run.id)}>
+              <Eye className="h-3.5 w-3.5" /> Open Live Watch Window
+            </ActionButton>
+          )}
           {run && !run.error && ['needs_approval', 'failed', 'rejected'].includes(run.state) && (
             <button type="button" className="secondary" disabled={busy} onClick={reinspect}>
               Re-inspect form
@@ -926,9 +931,16 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
                 </div>
               </div>
               <Badge value={item.is_submitted ? 'applied' : item.state} />
-              <button type="button" className="secondary" onClick={() => select(item)}>
-                Preview &amp; Activity <Icon name="arrow" />
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {openWatch && (
+                  <button type="button" className="secondary" onClick={() => openWatch(item.id)}>
+                    <Eye className="inline h-3.5 w-3.5 mr-1" /> Watch Live
+                  </button>
+                )}
+                <button type="button" className="secondary" onClick={() => select(item)}>
+                  Preview &amp; Activity <Icon name="arrow" />
+                </button>
+              </div>
             </li>
           ))}
         </ul>

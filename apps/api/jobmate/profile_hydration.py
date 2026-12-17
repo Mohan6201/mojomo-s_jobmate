@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from .resume import estimate_experience_months
+from .resume import URL, estimate_experience_months, extract_pdf_uri_links
 
 DATE_ROLE = re.compile(
     r"^(?P<title>.+?)\s+(?P<start>(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4})\s*[-–—to]+\s*(?P<end>Present|Current|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{4})$",
@@ -129,15 +129,65 @@ def hydrate_from_facts(facts: list[dict]) -> dict:
     }
 
 
+def _resume_enrichment(db, owner_id: int) -> dict:
+    row = db.execute(
+        """SELECT extracted_text, file_bytes, candidates
+           FROM resume_uploads
+           WHERE owner_id = %s
+           ORDER BY uploaded_at DESC LIMIT 1""",
+        (owner_id,),
+    ).fetchone()
+    if not row:
+        return {}
+    links: list[str] = []
+    for c in (row.get("candidates") or []):
+        if isinstance(c, dict) and c.get("kind") == "link" and c.get("value"):
+            links.append(str(c["value"]).strip())
+    text = str(row.get("extracted_text") or "")
+    for m in URL.finditer(text[:3000]):
+        val = m[0].rstrip(".,);]")
+        if not val.lower().startswith(("http://", "https://")):
+            val = "https://" + val
+        if val not in links:
+            links.append(val)
+    if row.get("file_bytes"):
+        for uri in extract_pdf_uri_links(bytes(row["file_bytes"])):
+            if uri not in links:
+                links.append(uri)
+
+    linkedin = next((u for u in links if "linkedin.com" in u.casefold()), "")
+    github = next((u for u in links if "github.com" in u.casefold()), "")
+    portfolio = next((u for u in links if u not in {linkedin, github} and not u.lower().startswith(("mailto:", "tel:"))), "")
+    location = ""
+    for line in text.splitlines()[:12]:
+        clean = " ".join(line.split())
+        if re.search(r"\b(?:India|United States|USA|UK|United Kingdom|Singapore|Chennai|Bengaluru|Bangalore|Hyderabad|Pune|Mumbai)\b", clean, re.IGNORECASE) and "@" not in clean and "http" not in clean.casefold() and len(clean) <= 90:
+            location = clean.strip("| ")
+            break
+    return {
+        "linkedin_url": linkedin,
+        "github_url": github,
+        "portfolio_url": portfolio,
+        "location": location,
+    }
+
+
 def load_effective_details(db, owner_id: int, facts: list[dict] | None = None) -> dict:
-    """Return saved structured details, falling back to facts hydration if profile_details isn't persisted yet."""
+    """Return saved structured details, falling back to facts hydration and uploaded résumé header/links."""
     row = db.execute("SELECT * FROM profile_details WHERE owner_id = %s", (owner_id,)).fetchone()
     if row:
-        return {k: v for k, v in row.items() if k not in {"owner_id", "updated_at"}}
-    if facts is None:
-        rev = db.execute(
-            "SELECT facts FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
-            (owner_id,),
-        ).fetchone()
-        facts = rev["facts"] if rev else []
-    return hydrate_from_facts(facts or [])
+        details = {k: v for k, v in row.items() if k not in {"owner_id", "updated_at"}}
+    else:
+        if facts is None:
+            rev = db.execute(
+                "SELECT facts FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
+                (owner_id,),
+            ).fetchone()
+            facts = rev["facts"] if rev else []
+        details = hydrate_from_facts(facts or [])
+
+    enrich = _resume_enrichment(db, owner_id)
+    for key in ("linkedin_url", "github_url", "portfolio_url", "location"):
+        if not details.get(key) and enrich.get(key):
+            details[key] = enrich[key]
+    return details

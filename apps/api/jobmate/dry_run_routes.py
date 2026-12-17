@@ -12,6 +12,7 @@ from .dry_run_plan import (
     MAX_FIELDS,
     SENSITIVE_LABELS,
     compute_run_progress,
+    find_missing_required_fields,
     inspection_target,
     is_autopilot_eligible,
     is_reusable_screening_question,
@@ -58,6 +59,11 @@ class SavedAnswerIn(StrictModel):
 
 class ExploreRunIn(StrictModel):
     job_id: int | None = Field(default=None, ge=1)
+
+
+class WatchRunIn(StrictModel):
+    job_id: int = Field(ge=1)
+    force: bool = False
 
 
 def _image_media_type(data: bytes) -> str:
@@ -265,7 +271,10 @@ def recheck_paused_runs(owner: Owner):
                     orig["attachment_filename"] = prop.get("attachment_filename")
                     orig["source"] = prop.get("source")
                     changed = True
-                elif not (answers.get(fid) or "").strip() and prop.get("proposal"):
+                elif prop.get("proposal") and (
+                    not (answers.get(fid) or "").strip()
+                    or (orig.get("source") in {None, "ai_copilot", "handoff_required"} and prop.get("source") not in {None, "ai_copilot", "handoff_required"})
+                ):
                     answers[fid] = prop["proposal"]
                     orig["proposal"] = prop["proposal"]
                     orig["source"] = prop.get("source")
@@ -294,6 +303,75 @@ def recheck_paused_runs(owner: Owner):
                 if next_state == "approved":
                     promoted_runs += 1
     return {"checked": len(paused_rows), "updated": resolved_runs, "approved": promoted_runs}
+
+
+@router.get("/blockers")
+def list_grouped_blockers(owner: Owner):
+    """Aggregate repeated missing required fields across paused runs so one verified answer unblocks multiple apps."""
+    with connect() as db:
+        rows = db.execute(
+            """SELECT r.id, r.fields, r.answers, j.company, j.title
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               WHERE r.owner_id = %s AND r.state = 'needs_approval'
+               ORDER BY r.updated_at DESC""",
+            (owner,),
+        ).fetchall()
+    groups: dict[str, dict] = {}
+    for row in rows:
+        missing = find_missing_required_fields(row.get("fields"), row.get("answers"))
+        seen_in_run: set[str] = set()
+        for f in missing:
+            label = (f.get("label") or "").strip()
+            qkey = normalize_question_key(label)
+            if len(qkey) < 2 or qkey in seen_in_run:
+                continue
+            seen_in_run.add(qkey)
+            entry = groups.setdefault(qkey, {
+                "question_key": qkey,
+                "question_label": label[:220],
+                "type": f.get("type") or "text",
+                "options": list(f.get("options") or [])[:25],
+                "sensitive": f.get("source") == "handoff_required" or normalize_question_key(label) in SENSITIVE_LABELS or any(s in label.casefold() for s in SENSITIVE_LABELS),
+                "affected_count": 0,
+                "run_ids": [],
+                "companies": [],
+            })
+            entry["affected_count"] += 1
+            entry["run_ids"].append(str(row["id"]))
+            if row["company"] not in entry["companies"]:
+                entry["companies"].append(row["company"])
+            if not entry["options"] and f.get("options"):
+                entry["options"] = list(f["options"])[:25]
+    ordered = sorted(groups.values(), key=lambda g: (-g["affected_count"], g["question_label"]))
+    return {"blockers": ordered, "paused_runs": len(rows)}
+
+
+@router.post("/blockers/resolve", dependencies=MUTATION)
+def resolve_grouped_blocker(owner: Owner, data: SavedAnswerIn):
+    """Save a reusable blocker answer and immediately re-evaluate all paused runs."""
+    saved = upsert_saved_answer(owner, data)
+    rechecked = recheck_paused_runs(owner)
+    return {"saved": saved, **rechecked}
+
+
+@router.post("/watch-run", dependencies=MUTATION)
+def watch_or_queue_run(owner: Owner, data: WatchRunIn):
+    """Open an existing dry run for live watching or enqueue one immediately for a matching job."""
+    with connect() as db:
+        existing = db.execute(
+            """SELECT id, job_id, state
+               FROM application_dry_runs
+               WHERE owner_id = %s AND job_id = %s
+               ORDER BY created_at DESC LIMIT 1""",
+            (owner, data.job_id),
+        ).fetchone()
+    if existing:
+        if existing["state"] in {"queued", "inspecting"} or not data.force:
+            return existing
+        if existing["state"] in {"needs_approval", "failed", "rejected"}:
+            return retry_run(owner, existing["id"])
+    return enqueue(owner, job_id=data.job_id)
 
 
 @router.get("")
@@ -567,6 +645,88 @@ def read_live_trace(owner: Owner, run_id: UUID):
     }
 
 
+@router.get("/{run_id}/frames")
+def list_run_frames(owner: Owner, run_id: UUID):
+    """Return ordered sequence of Playwright action frames captured during scan & fill."""
+    with connect() as db:
+        run = db.execute(
+            "SELECT id, state FROM application_dry_runs WHERE id = %s AND owner_id = %s",
+            (run_id, owner),
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Dry run not found")
+        rows = db.execute(
+            """SELECT seq, stage, headline, field_label, typed_value, created_at
+               FROM dry_run_frames
+               WHERE run_id = %s
+               ORDER BY seq ASC""",
+            (run_id,),
+        ).fetchall()
+        if not rows:
+            artifacts = db.execute(
+                """SELECT kind FROM dry_run_artifacts
+                   WHERE run_id = %s AND kind IN ('live_page', 'filled_live_page', 'preview', 'fields')
+                   ORDER BY CASE kind
+                       WHEN 'live_page' THEN 1
+                       WHEN 'filled_live_page' THEN 2
+                       WHEN 'preview' THEN 3
+                       ELSE 4
+                   END""",
+                (run_id,),
+            ).fetchall()
+            rows = [
+                {
+                    "seq": idx + 1,
+                    "stage": a["kind"],
+                    "headline": {
+                        "live_page": "ATS page opened in Chromium",
+                        "filled_live_page": "Auto-filled form fields preview",
+                        "preview": "Rendered dry-run form packet",
+                        "fields": "Form structure scan",
+                    }.get(a["kind"], a["kind"]),
+                    "field_label": "",
+                    "typed_value": "",
+                    "artifact_kind": a["kind"],
+                }
+                for idx, a in enumerate(artifacts)
+            ]
+    return {"run_id": run_id, "state": run["state"], "frames": rows}
+
+
+@router.get("/{run_id}/frames/{seq}")
+def read_run_frame_image(owner: Owner, run_id: UUID, seq: int):
+    """Serve an individual captured Playwright action frame JPEG/PNG."""
+    with connect() as db:
+        row = db.execute(
+            """SELECT f.image
+               FROM dry_run_frames f
+               JOIN application_dry_runs r ON r.id = f.run_id
+               WHERE r.owner_id = %s AND r.id = %s AND f.seq = %s""",
+            (owner, run_id, seq),
+        ).fetchone()
+        if row:
+            raw = bytes(row["image"])
+            return Response(raw, media_type=_image_media_type(raw), headers={"Cache-Control": "no-store"})
+        artifacts = db.execute(
+            """SELECT a.image
+               FROM dry_run_artifacts a
+               JOIN application_dry_runs r ON r.id = a.run_id
+               WHERE r.owner_id = %s AND r.id = %s
+                 AND a.kind IN ('live_page', 'filled_live_page', 'preview', 'fields')
+               ORDER BY CASE a.kind
+                   WHEN 'live_page' THEN 1
+                   WHEN 'filled_live_page' THEN 2
+                   WHEN 'preview' THEN 3
+                   ELSE 4
+               END""",
+            (owner, run_id),
+        ).fetchall()
+        if 1 <= seq <= len(artifacts):
+            raw = bytes(artifacts[seq - 1]["image"])
+            return Response(raw, media_type=_image_media_type(raw), headers={"Cache-Control": "no-store"})
+    raise HTTPException(404, "Frame not found")
+
+
 @router.post("/{run_id}/fill", dependencies=MUTATION)
 def prepare_fill(owner: Owner, run_id: UUID):
     with connect() as db:
@@ -679,6 +839,7 @@ def retry_run(owner: Owner, run_id: UUID):
         ).fetchone():
             raise HTTPException(409, "Another dry run is already active for this job")
         db.execute("DELETE FROM dry_run_artifacts WHERE run_id = %s", (run_id,))
+        db.execute("DELETE FROM dry_run_frames WHERE run_id = %s", (run_id,))
         return db.execute(
             """UPDATE application_dry_runs
                SET state = 'queued', profile_revision_id = %s, preferences_hash = %s,

@@ -71,7 +71,7 @@ export const WorkspaceEventsContext = createContext({
   live: false,
   transport: 'offline',
   lastEvent: null,
-  subscribe: () => () => {},
+  subscribe: (_scopes, _callback) => () => {},
 });
 
 export function useWorkspaceEventsProvider(enabled) {

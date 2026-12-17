@@ -11,13 +11,13 @@ import {
   SearchField,
   listingLocation,
 } from '../../components/workspace-ui';
-import { Bot } from 'lucide-react';
+import { Bot, Eye } from 'lucide-react';
 import AgentCopilotDrawer from './AgentCopilotDrawer';
 import JobReview from './JobReview';
 import ResumeTailor from './ResumeTailor';
 import RouteEvidence from './RouteEvidence';
 
-export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, openPanel }) {
+export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, openPanel, openWatch }) {
   const pageSize = 25;
   const [offset, setOffset] = useState(0);
   const [query, setQuery] = useState(initialMatchFilter?.query ?? '');
@@ -483,20 +483,37 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
                 Save
               </button>
               {job.route?.strategy === 'DIRECT_ATS' && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    act(() =>
-                      mutate(
-                        () => request('/api/dry-runs?job_id=' + job.job_id, 'POST'),
-                        'Preview queued. Check Dry runs for progress.'
+                <>
+                  {openWatch && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        act(async () => {
+                          const res = await request('/api/dry-runs/watch-run', 'POST', { job_id: job.job_id });
+                          if (res?.id) openWatch(res.id);
+                        })
+                      }
+                    >
+                      <Eye className="inline h-3.5 w-3.5 mr-1" /> Watch &amp; Apply
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={busy}
+                    onClick={() =>
+                      act(() =>
+                        mutate(
+                          () => request('/api/dry-runs?job_id=' + job.job_id, 'POST'),
+                          'Preview queued. Check Dry runs for progress.'
+                        )
                       )
-                    )
-                  }
-                >
-                  Queue preview
-                </button>
+                    }
+                  >
+                    Queue preview
+                  </button>
+                </>
               )}
               {openPanel && (
                 <button

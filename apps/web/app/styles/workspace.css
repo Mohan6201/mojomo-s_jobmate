@@ -410,6 +410,49 @@ progress.jm-progress::-moz-progress-bar {
   background: var(--accent);
   border-radius: 999px;
 }
+.watch-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--ok-dot);
+  flex-shrink: 0;
+}
+.watch-live-dot.streaming {
+  background: #38bdf8;
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.25);
+}
+.nav-section-label {
+  padding: .65rem .65rem .25rem;
+  font-size: .68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .08em;
+  color: var(--ink-muted);
+}
+.shell[data-collapsed="true"] .nav-section-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.fit-ring {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+.fit-ring-track {
+  fill: none;
+  stroke: var(--control);
+  stroke-width: 4;
+}
+.fit-ring-fill {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }

@@ -85,6 +85,35 @@ def read_docx(data: bytes) -> str:
     return "\n".join(paragraphs)
 
 
+def extract_pdf_uri_links(data: bytes) -> list[str]:
+    try:
+        from pypdf import PdfReader
+        from pypdf.errors import PyPdfError
+    except ImportError:
+        return []
+
+    uris: list[str] = []
+    seen: set[str] = set()
+    try:
+        reader = PdfReader(BytesIO(data))
+        if reader.is_encrypted:
+            return []
+        for page in reader.pages[:20]:
+            for annot in (page.get("/Annots") or []):
+                try:
+                    obj = annot.get_object()
+                    action = obj.get("/A") or {}
+                    uri = str(action.get("/URI") or "").strip()
+                    if uri.lower().startswith(("http://", "https://")) and uri.casefold() not in seen:
+                        seen.add(uri.casefold())
+                        uris.append(uri)
+                except Exception:
+                    continue
+    except (PyPdfError, ValueError, OSError, TypeError, RecursionError):
+        return []
+    return uris
+
+
 def read_pdf(data: bytes) -> str:
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
@@ -95,7 +124,12 @@ def read_pdf(data: bytes) -> str:
             raise ResumeError("Encrypted PDFs are unsupported")
         if len(reader.pages) > 20:
             raise ResumeError("Résumé PDFs must have at most 20 pages")
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        low = text.casefold()
+        extra_uris = [u for u in extract_pdf_uri_links(data) if u.casefold().rstrip("/") not in low]
+        if extra_uris:
+            text = f"Links: {' | '.join(extra_uris)}\n{text}"
+        return text
     except (PyPdfError, ValueError, OSError, TypeError, RecursionError) as exc:
         if isinstance(exc, ResumeError):
             raise

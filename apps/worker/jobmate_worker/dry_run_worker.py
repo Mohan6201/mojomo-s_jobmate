@@ -68,7 +68,18 @@ def _append_run_audit(run_id, lease_token, event: str, detail: str = ""):
         pass
 
 
-def _push_live_frame(run_id, lease_token, stage: str, message: str, frame_bytes: bytes | None, *, kind: str = "live_page"):
+def _push_live_frame(
+    run_id,
+    lease_token,
+    stage: str,
+    message: str,
+    frame_bytes: bytes | None,
+    *,
+    kind: str = "live_page",
+    seq: int | None = None,
+    field_label: str = "",
+    typed_value: str = "",
+):
     """Stream intermediate headless Chromium screenshots + action events into Postgres so the Live Theater updates in real time."""
     if not run_id:
         return
@@ -80,6 +91,19 @@ def _push_live_frame(run_id, lease_token, stage: str, message: str, frame_bytes:
                        ON CONFLICT (run_id, kind) DO UPDATE SET image = excluded.image""",
                     (run_id, kind, frame_bytes),
                 )
+                if seq is not None and seq <= 20:
+                    db.execute(
+                        """INSERT INTO dry_run_frames (run_id, seq, stage, headline, field_label, typed_value, image)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s)
+                           ON CONFLICT (run_id, seq) DO UPDATE
+                           SET stage = excluded.stage,
+                               headline = excluded.headline,
+                               field_label = excluded.field_label,
+                               typed_value = excluded.typed_value,
+                               image = excluded.image,
+                               created_at = now()""",
+                        (run_id, seq, stage[:60], message[:200], field_label[:160], typed_value[:240], frame_bytes),
+                    )
             if lease_token:
                 db.execute(
                     """UPDATE application_dry_runs
@@ -153,8 +177,32 @@ def inspect(state):
     )
     _append_run_audit(state.get("run_id"), state.get("lease_token"), "inspecting_form", f"Scanning {state.get('ats_type')} live page & fields")
 
-    def _on_scan_frame(stage: str, msg: str, frame: bytes):
-        _push_live_frame(state.get("run_id"), state.get("lease_token"), stage, msg, frame, kind="live_page")
+    if state.get("run_id"):
+        try:
+            with connect() as db:
+                db.execute("DELETE FROM dry_run_frames WHERE run_id = %s", (state["run_id"],))
+        except psycopg.Error:
+            pass
+
+    frame_seq = 0
+
+    def _next_seq() -> int:
+        nonlocal frame_seq
+        frame_seq += 1
+        return frame_seq
+
+    def _on_scan_frame(stage: str, msg: str, frame: bytes, field_label: str = "", typed_value: str = ""):
+        _push_live_frame(
+            state.get("run_id"),
+            state.get("lease_token"),
+            stage,
+            msg,
+            frame,
+            kind="live_page",
+            seq=_next_seq(),
+            field_label=field_label,
+            typed_value=typed_value,
+        )
 
     fields, live_page, diag = fetch_fields_with_trace(state["ats_type"], state["destination"], on_frame=_on_scan_frame)
     _append_run_audit(
@@ -231,8 +279,18 @@ def inspect(state):
         + (" · original résumé ready" if att_ready else ""),
     )
 
-    def _on_fill_frame(stage: str, msg: str, frame: bytes):
-        _push_live_frame(state.get("run_id"), state.get("lease_token"), stage, msg, frame, kind="filled_live_page")
+    def _on_fill_frame(stage: str, msg: str, frame: bytes, field_label: str = "", typed_value: str = ""):
+        _push_live_frame(
+            state.get("run_id"),
+            state.get("lease_token"),
+            stage,
+            msg,
+            frame,
+            kind="filled_live_page",
+            seq=_next_seq(),
+            field_label=field_label,
+            typed_value=typed_value,
+        )
 
     filled_live_page = capture_live_fill_preview(
         state["ats_type"],

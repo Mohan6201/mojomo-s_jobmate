@@ -2,7 +2,9 @@ from io import BytesIO
 import unittest
 from zipfile import ZipFile
 
-from jobmate.resume import ResumeError, extract_candidates, extract_text
+from pypdf import PdfWriter
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject, TextStringObject
+from jobmate.resume import ResumeError, extract_candidates, extract_pdf_uri_links, extract_text
 
 
 def docx(xml: str) -> bytes:
@@ -91,6 +93,26 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(skills, ["AWS", "Terraform", "Docker"])
         self.assertEqual(years, ["2.8"])
         self.assertIn("Automated EKS deployments.", exp)
+
+    def test_extract_pdf_uri_links_from_annotations(self):
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=200, height=200)
+        annot = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Link"),
+            NameObject("/Rect"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(50), NumberObject(50)]),
+            NameObject("/A"): DictionaryObject({
+                NameObject("/S"): NameObject("/URI"),
+                NameObject("/URI"): TextStringObject("https://www.linkedin.com/in/mohan6201"),
+            }),
+        })
+        page[NameObject("/Annots")] = ArrayObject([annot])
+        buf = BytesIO()
+        writer.write(buf)
+        raw = buf.getvalue()
+        self.assertIn("https://www.linkedin.com/in/mohan6201", extract_pdf_uri_links(raw))
+        extracted = extract_text("resume.pdf", raw)
+        self.assertIn("https://www.linkedin.com/in/mohan6201", extracted)
 
 
 if __name__ == "__main__":

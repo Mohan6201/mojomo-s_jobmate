@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   Bot,
   CheckCircle2,
   Cpu,
+  Eye,
   Layers,
   Mail,
   Pause,
@@ -70,12 +71,18 @@ function formatTimeSafe(value) {
   }
 }
 
-export default function SummaryPanel({ openPanel }) {
+export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) {
   const [feedMode, setFeedMode] = useState('profile');
   const [opStatus, setOpStatus] = useState('');
   const [autoStatus, setAutoStatus] = useState('');
+  const [blockerDrafts, setBlockerDrafts] = useState({});
   const { busy: opBusy, error: opError, act: opAct } = useAction();
   const { busy: autoBusy, error: autoError, act: autoAct } = useAction();
+  const blockersRes = useLiveResource('/api/dry-runs/blockers', {
+    key: 'blockers',
+    scopes: ['application_dry_runs'],
+    fallbackInterval: 12000,
+  });
   const agentRuns = useLiveResource('/api/agents/runs?limit=4', {
     key: 'runs',
     scopes: ['agent_runs', 'jobs'],
@@ -107,6 +114,12 @@ export default function SummaryPanel({ openPanel }) {
       {refreshing ? 'Refreshing…' : 'Refresh now'}
     </button>
   );
+
+  useEffect(() => {
+    if (!watchRefreshKey) return;
+    refresh();
+    blockersRes.refresh();
+  }, [watchRefreshKey]);
 
   if (!summary) {
     return loadError ? (
@@ -518,9 +531,9 @@ export default function SummaryPanel({ openPanel }) {
                           <button
                             type="button"
                             className="quiet text-[11px]"
-                            onClick={() => openPanel('Dry runs', { runId: run.id })}
+                            onClick={() => (openWatch ? openWatch(run.id) : openPanel('Dry runs', { runId: run.id }))}
                           >
-                            {['queued', 'inspecting'].includes(effectiveState) ? 'Watch Live Browser' : 'Preview & Activity'}
+                            {['queued', 'inspecting'].includes(effectiveState) ? 'Watch Live Stream' : 'Watch Replay & Form'}
                           </button>
                         </div>
                       </div>
@@ -635,6 +648,165 @@ export default function SummaryPanel({ openPanel }) {
           </details>
         )}
       </GlassCard>
+
+      {Array.isArray(blockersRes.items) && blockersRes.items.length > 0 && (
+        <GlassCard className="mb-5 border-amber-500/35 bg-amber-500/5 p-4" aria-label="Grouped blockers queue">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-amber-400" />
+              <h3 className="text-sm font-bold text-[var(--jm-text)]">
+                What Needs You Now ({blockersRes.items.length} question{blockersRes.items.length > 1 ? 's' : ''} blocking{' '}
+                {blockersRes.data?.paused_runs ?? 0} paused app{(blockersRes.data?.paused_runs ?? 0) === 1 ? '' : 's'})
+              </h3>
+            </div>
+            <button type="button" className="quiet text-xs" onClick={() => openPanel('Dry runs')}>
+              Open Review Queue →
+            </button>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            {blockersRes.items.slice(0, 4).map((blk) => {
+              const draft = blockerDrafts[blk.question_key] || '';
+              return (
+                <div
+                  key={blk.question_key}
+                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
+                >
+                  <div>
+                    <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                      <Pill tone="amber">
+                        Unblocks {blk.affected_count} app{blk.affected_count > 1 ? 's' : ''}
+                      </Pill>
+                      <span className="text-[11px] text-[var(--jm-muted)]">{blk.companies.slice(0, 3).join(', ')}</span>
+                    </div>
+                    <p className="text-xs font-semibold text-[var(--jm-text)]">{blk.question_label}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {blk.options && blk.options.length > 0 ? (
+                      <select
+                        value={draft}
+                        onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                        className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                      >
+                        <option value="">Select verified answer…</option>
+                        {blk.options.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={draft}
+                        onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                        placeholder="Enter reusable verified answer…"
+                        className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                      />
+                    )}
+                    <ActionButton
+                      size="sm"
+                      loading={autoBusy}
+                      disabled={!draft.trim()}
+                      onClick={() =>
+                        autoAct(async () => {
+                          setAutoStatus('');
+                          const res = await request('/api/dry-runs/blockers/resolve', 'POST', {
+                            question_label: blk.question_label,
+                            answer: draft.trim(),
+                          });
+                          setAutoStatus(
+                            `Saved "${blk.question_label.slice(0, 36)}…" · updated ${res.updated}, auto-approved ${res.approved} app(s).`
+                          );
+                          await Promise.all([refresh(), blockersRes.refresh()]);
+                        })
+                      }
+                    >
+                      Save &amp; Unblock {blk.affected_count}
+                    </ActionButton>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </GlassCard>
+      )}
+
+      {topMatches.length > 0 && (
+        <GlassCard className="mb-5 p-4" aria-label="Top Live Fits Showcase">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <TrendingUp className="h-4 w-4 text-emerald-400" />
+              <h3 className="text-sm font-bold text-[var(--jm-text)]">Top Live Fits — 1-Click Watch &amp; Apply</h3>
+            </div>
+            <button type="button" className="quiet text-xs" onClick={() => openPanel('Matches')}>
+              Explore All Matches →
+            </button>
+          </div>
+          <div className="grid gap-3 md:grid-cols-3">
+            {topMatches.slice(0, 3).map((job) => {
+              const pct = Math.max(0, Math.min(100, Math.round(job.score ?? 0)));
+              const dash = Math.round(100.5 * (1 - pct / 100) * 10) / 10;
+              return (
+                <div
+                  key={`showcase-${job.id}`}
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-3"
+                >
+                  <div className="flex items-start justify-between gap-2.5">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--jm-muted)]">
+                        {job.company}
+                      </p>
+                      <h4 className="mt-0.5 line-clamp-2 text-xs font-bold text-[var(--jm-text)]">{job.title}</h4>
+                      <p className="mt-1 truncate text-[11px] text-[var(--jm-muted)]">{listingLocation(job)}</p>
+                    </div>
+                    <div className="relative flex h-11 w-11 shrink-0 items-center justify-center">
+                      <svg className="fit-ring" viewBox="0 0 40 40" aria-hidden="true">
+                        <circle className="fit-ring-track" cx="20" cy="20" r="16" />
+                        <circle
+                          className="fit-ring-fill"
+                          cx="20"
+                          cy="20"
+                          r="16"
+                          strokeDasharray="100.5"
+                          strokeDashoffset={dash}
+                        />
+                      </svg>
+                      <span className="absolute text-[11px] font-bold tabular-nums text-[var(--jm-text)]">
+                        {pct}%
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {job.route_strategy && <Badge value={job.route_strategy} />}
+                    {job.route_strategy === 'DIRECT_ATS' && openWatch ? (
+                      <ActionButton
+                        size="sm"
+                        loading={opBusy}
+                        onClick={() =>
+                          opAct(async () => {
+                            const run = await request('/api/dry-runs/watch-run', 'POST', { job_id: job.id });
+                            if (run?.id) openWatch(run.id);
+                          })
+                        }
+                      >
+                        <Eye className="h-3.5 w-3.5" /> Watch &amp; Apply
+                      </ActionButton>
+                    ) : (
+                      <button
+                        type="button"
+                        className="quiet text-xs"
+                        onClick={() => openPanel('Matches', { query: job.title, scope: 'all' })}
+                      >
+                        Open Match →
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </GlassCard>
+      )}
 
       <GlassCard className="mb-5 p-4" aria-label="First-applicant operations">
         <div className="flex flex-wrap items-center justify-between gap-3">

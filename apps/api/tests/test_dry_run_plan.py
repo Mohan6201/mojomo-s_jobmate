@@ -2,6 +2,7 @@ import unittest
 
 from jobmate.dry_run_plan import (
     compute_run_progress,
+    find_missing_required_fields,
     inspection_target,
     is_autopilot_eligible,
     is_reusable_screening_question,
@@ -313,3 +314,50 @@ class DryRunPlanTests(unittest.TestCase):
         self.assertIn("Freshworks", tpl["subject"])
         self.assertIn("immediate onboarding", tpl["body"])
         self.assertIn("Kubernetes", tpl["body"])
+
+    def test_paused_form_blockers_tekion_grafana_okta_gitlab(self):
+        fields = [
+            {"label": "Resume/CV", "type": "file", "required": True},
+            {"label": "Resume/CV", "type": "textarea", "required": True},
+            {"label": "LinkedIn Profile (Strongly Preferred)", "type": "text", "required": True},
+            {"label": "Total Years of Work Experience", "type": "text", "required": True},
+            {"label": "What is your notice period? (e.g., Immediate, 15 days, 30 days)", "type": "textarea", "required": True},
+            {"label": "What country and time zone are you based in?", "type": "text", "required": True},
+            {"label": "Are you based in the UK, Germany, Sweden, Spain or Ireland?", "type": "select", "required": True, "options": ["Yes", "No"]},
+            {"label": "Have you previously been employed by Okta, Inc. or any of its subsidiaries in the past?", "type": "select", "required": True, "options": ["Yes", "No"]},
+            {"label": "Will you now or in the future require sponsorship for employment visa status?", "type": "text", "required": True},
+        ]
+        proposals = propose(
+            fields,
+            [{"kind": "name", "value": "Mohana Srinivasan"}, {"kind": "experience_years", "value": "4"}],
+            preferences={
+                "notice_days": 0,
+                "country": "IN",
+                "work_authorization": [{"country": "IN", "status": "authorized"}],
+            },
+            details={
+                "linkedin_url": "https://www.linkedin.com/in/mohan6201",
+                "location": "Chennai, Tamil Nadu, India",
+                "work_history": [{"company": "CloudScale Infra", "role": "AWS DevOps Engineer"}],
+            },
+            uploaded_resume={"id": 1, "filename": "Mohana_Srinivasan-Resume.pdf", "has_file": True},
+            job={"company": "Okta (India)", "title": "Cloud Engineer", "locations": ["Bengaluru, India"]},
+        )
+        by_label = {item["label"]: item for item in proposals}
+        self.assertTrue(proposals[0]["attachment_ready"])
+        self.assertEqual(proposals[0]["source"], "uploaded_resume")
+        self.assertEqual(proposals[1]["proposal"], "See attached PDF résumé (Mohana_Srinivasan-Resume.pdf).")
+        self.assertEqual(by_label["LinkedIn Profile (Strongly Preferred)"]["proposal"], "https://www.linkedin.com/in/mohan6201")
+        self.assertEqual(by_label["Total Years of Work Experience"]["proposal"], "4")
+        self.assertEqual(
+            by_label["What is your notice period? (e.g., Immediate, 15 days, 30 days)"]["proposal"],
+            "Immediate joiner (0 days notice)",
+        )
+        self.assertIn("IST", by_label["What country and time zone are you based in?"]["proposal"])
+        self.assertEqual(by_label["Are you based in the UK, Germany, Sweden, Spain or Ireland?"]["proposal"], "No")
+        self.assertEqual(by_label["Have you previously been employed by Okta, Inc. or any of its subsidiaries in the past?"]["proposal"], "No")
+        self.assertEqual(by_label["Will you now or in the future require sponsorship for employment visa status?"]["proposal"], "No")
+        answers = {p["id"]: p["proposal"] for p in proposals if p.get("proposal")}
+        self.assertEqual(find_missing_required_fields(proposals, answers), [])
+        ok, _ = is_autopilot_eligible(proposals, answers)
+        self.assertTrue(ok)

@@ -218,6 +218,65 @@ def extract_fields(html):
     return candidates[0]
 
 
+def _emit_frame(on_frame, stage: str, msg: str, frame: bytes, field_label: str = "", typed_value: str = ""):
+    if not on_frame or not frame:
+        return
+    try:
+        import inspect as _inspect
+        sig = _inspect.signature(on_frame)
+        if len(sig.parameters) >= 5:
+            on_frame(stage, msg, frame, field_label, typed_value)
+        else:
+            on_frame(stage, msg, frame)
+    except Exception:
+        pass
+
+
+def _inject_agent_hud(page, stage: str, headline: str, detail: str = ""):
+    try:
+        page.evaluate(
+            """([stage, headline, detail]) => {
+                let hud = document.getElementById('jobmate-live-agent-hud');
+                if (!hud) {
+                    hud = document.createElement('div');
+                    hud.id = 'jobmate-live-agent-hud';
+                    hud.style.cssText = [
+                        'position:fixed', 'top:14px', 'right:14px', 'z-index:2147483647',
+                        'max-width:390px', 'padding:10px 14px', 'border-radius:12px',
+                        'background:rgba(10,16,24,0.92)', 'color:#f8fafc',
+                        'border:1px solid rgba(52,211,153,0.55)',
+                        'box-shadow:0 12px 32px rgba(0,0,0,0.35)',
+                        'font:600 12px/1.45 system-ui,-apple-system,sans-serif',
+                        'backdrop-filter:blur(8px)'
+                    ].join(';');
+                    document.body.appendChild(hud);
+                }
+                hud.innerHTML = '';
+                const top = document.createElement('div');
+                top.style.cssText = 'display:flex;align-items:center;gap:6px;font-size:11px;color:#34d399;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;';
+                top.textContent = 'Jobmate Live Agent · ' + stage.replace(/_/g, ' ');
+                const body = document.createElement('div');
+                body.style.cssText = 'font-size:13px;font-weight:700;color:#ffffff;';
+                body.textContent = headline;
+                hud.appendChild(top);
+                hud.appendChild(body);
+                if (detail) {
+                    const sub = document.createElement('div');
+                    sub.style.cssText = 'margin-top:3px;font-size:11px;font-weight:500;color:#cbd5e1;word-break:break-word;';
+                    sub.textContent = detail;
+                    hud.appendChild(sub);
+                }
+                const guard = document.createElement('div');
+                guard.style.cssText = 'margin-top:5px;font-size:10px;color:#fbbf24;';
+                guard.textContent = 'Read-Only Safe Mode · Submit Blocked';
+                hud.appendChild(guard);
+            }""",
+            [stage, headline[:120], detail[:140]],
+        )
+    except Exception:
+        pass
+
+
 def fetch_rendered_html_with_trace(target: str, on_frame=None) -> tuple[bytes, bytes | None, dict]:
     from playwright.sync_api import sync_playwright
 
@@ -255,27 +314,36 @@ def fetch_rendered_html_with_trace(target: str, on_frame=None) -> tuple[bytes, b
         page = context.new_page()
         resp = page.goto(target, wait_until="domcontentloaded", timeout=18000)
         http_status = resp.status if resp else None
-        if on_frame:
-            try:
-                on_frame("opening_page", f"Loaded {allowed_host} (HTTP {http_status or '?'})", page.screenshot(type="jpeg", quality=68))
-            except Exception:
-                pass
+        _inject_agent_hud(page, "opening_page", f"Loaded {allowed_host}", f"HTTP {http_status or '?'}")
+        try:
+            _emit_frame(on_frame, "opening_page", f"Loaded {allowed_host} (HTTP {http_status or '?'})", page.screenshot(type="jpeg", quality=68))
+        except Exception:
+            pass
         try:
             page.wait_for_selector("input, textarea, select", timeout=8000)
             page.wait_for_load_state("networkidle", timeout=4000)
         except Exception:
             page.wait_for_timeout(1200)
+        try:
+            page.evaluate(
+                """() => {
+                    const target = document.querySelector('#application-form, #application, form, input:not([type="hidden"])');
+                    if (target) target.scrollIntoView({block: 'start'});
+                }"""
+            )
+        except Exception:
+            pass
         final_url = page.url
         page_title = (page.title() or "")[:180]
         forms_found = page.locator("form").count()
         inputs_found = page.locator("input, textarea, select").count()
         content = page.content().encode("utf-8")[:MAX_PAGE_BYTES + 1]
         try:
+            _inject_agent_hud(page, "scanning_form", f"Scanned {inputs_found} live controls", page_title)
             shot = page.screenshot(full_page=False, timeout=5000)
             if len(shot) <= MAX_ARTIFACT_BYTES:
                 live_shot = shot
-            if on_frame:
-                on_frame("scanning_form", f"Discovered {inputs_found} interactive controls", page.screenshot(type="jpeg", quality=70))
+            _emit_frame(on_frame, "scanning_form", f"Discovered {inputs_found} interactive controls", page.screenshot(type="jpeg", quality=70))
         except Exception:
             live_shot = None
         context.close()
@@ -294,7 +362,7 @@ def fetch_rendered_html_with_trace(target: str, on_frame=None) -> tuple[bytes, b
 
 
 def capture_live_fill_preview(ats: str, destination: str, proposed_fields: list[dict], on_frame=None) -> bytes | None:
-    """Safely render the live ATS page in headless Chromium, visually pre-fill verified answers without submitting, and stream live JPEG frames."""
+    """Safely render the live ATS application form in headless Chromium, scroll into the form, fill verified answers via React-safe setters without submitting, and capture an incremental multi-frame replay."""
     from playwright.sync_api import sync_playwright
 
     target = inspection_target(ats, destination)
@@ -334,15 +402,38 @@ def capture_live_fill_preview(ats: str, destination: str, proposed_fields: list[
         try:
             page.goto(target, wait_until="domcontentloaded", timeout=18000)
             try:
-                page.wait_for_selector("input, textarea, select", timeout=7000)
+                page.wait_for_selector("input, textarea, select, [role='combobox']", timeout=8000)
             except Exception:
-                page.wait_for_timeout(1000)
+                page.wait_for_timeout(1200)
 
-            if on_frame:
-                try:
-                    on_frame("opening_form", f"Opened live employer application: {urlsplit(target).netloc}", page.screenshot(type="jpeg", quality=68))
-                except Exception:
-                    pass
+            # Click non-submitting "Apply for this job" reveal button if no form inputs are visible yet
+            try:
+                visible_inputs = page.locator("input:visible, textarea:visible, select:visible").count()
+                if visible_inputs < 2:
+                    apply_btn = page.locator("a[href*='#app'], button:has-text('Apply'), a:has-text('Apply for this job')").first
+                    if apply_btn.count() > 0:
+                        apply_btn.click(timeout=3000)
+                        page.wait_for_timeout(800)
+            except Exception:
+                pass
+
+            # Scroll directly into the application form so the viewport frames live inputs, not JD prose
+            try:
+                page.evaluate(
+                    """() => {
+                        const formTarget = document.querySelector('#application-form, #application, form[action], form, input:not([type="hidden"])');
+                        if (formTarget) formTarget.scrollIntoView({behavior: 'instant', block: 'start'});
+                    }"""
+                )
+                page.wait_for_timeout(150)
+            except Exception:
+                pass
+
+            _inject_agent_hud(page, "opening_form", f"Application Form Active · {urlsplit(target).netloc}", f"{len(fill_targets)} verified fields ready to fill")
+            try:
+                _emit_frame(on_frame, "opening_form", f"Opened live employer form ({urlsplit(target).netloc})", page.screenshot(type="jpeg", quality=68))
+            except Exception:
+                pass
 
             filled_names: list[str] = []
             for idx, item in enumerate(fill_targets):
@@ -367,9 +458,9 @@ def capture_live_fill_preview(ats: str, destination: str, proposed_fields: list[
                                         badge.style.cssText = 'margin-top:6px;font:600 12px/1.3 system-ui;color:#059669;background:#ecfdf5;border:1px solid #34d399;border-radius:6px;padding:4px 8px;display:inline-block;';
                                         box.appendChild(badge);
                                     }
-                                    badge.textContent = 'Jobmate Ready: ' + attachmentName;
+                                    badge.textContent = 'Jobmate Attached: ' + attachmentName;
                                 }
-                                fileInput.scrollIntoView({block: 'center'});
+                                fileInput.scrollIntoView({behavior: 'instant', block: 'center'});
                                 return true;
                             }""",
                             [item["attachment"]],
@@ -379,36 +470,83 @@ def capture_live_fill_preview(ats: str, destination: str, proposed_fields: list[
                             """([labelText, valText, ftype]) => {
                                 const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
                                 const targetNorm = norm(labelText);
-                                const controls = Array.from(document.querySelectorAll('input, textarea, select'));
+                                const setNativeValue = (el, v) => {
+                                    const proto = el.tagName === 'TEXTAREA'
+                                        ? window.HTMLTextAreaElement.prototype
+                                        : el.tagName === 'SELECT'
+                                          ? window.HTMLSelectElement.prototype
+                                          : window.HTMLInputElement.prototype;
+                                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                                    if (setter) setter.call(el, v);
+                                    else el.value = v;
+                                };
+                                const controls = Array.from(document.querySelectorAll('input, textarea, select, [role="combobox"]'));
                                 let match = null;
+                                let bestScore = 0;
                                 for (const el of controls) {
                                     if (el.type === 'hidden' || el.type === 'password' || el.type === 'file') continue;
+                                    const container = el.closest('[class*="field"], [data-field], fieldset, li, div');
+                                    const directLabel = (el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.innerText)
+                                        || el.closest('label')?.innerText
+                                        || '';
                                     const hints = [
+                                        directLabel,
                                         el.getAttribute('aria-label'),
                                         el.getAttribute('placeholder'),
                                         el.name,
-                                        el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.innerText,
-                                        el.closest('label')?.innerText,
-                                        el.closest('div, fieldset')?.querySelector('label')?.innerText,
+                                        container?.querySelector('label')?.innerText,
                                     ].filter(Boolean).map(norm);
-                                    if (hints.some(h => h && (h === targetNorm || h.includes(targetNorm) || targetNorm.includes(h)))) {
-                                        match = el;
-                                        break;
+                                    for (const h of hints) {
+                                        if (!h) continue;
+                                        let score = 0;
+                                        if (h === targetNorm) score = 100;
+                                        else if (targetNorm.length >= 4 && h.includes(targetNorm)) score = 70 + Math.min(20, Math.round((targetNorm.length / h.length) * 20));
+                                        else if (h.length >= 6 && targetNorm.includes(h) && h.length >= targetNorm.length * 0.6) score = 50 + Math.round((h.length / targetNorm.length) * 15);
+                                        if (score > bestScore) {
+                                            bestScore = score;
+                                            match = el;
+                                        }
                                     }
                                 }
-                                if (!match) return false;
-                                match.scrollIntoView({block: 'center'});
-                                match.style.outline = '2px solid #10b981';
-                                match.style.backgroundColor = 'rgba(16, 185, 129, 0.08)';
-                                if (match.tagName === 'SELECT') {
+                                if (!match || bestScore < 50) return false;
+                                match.scrollIntoView({behavior: 'instant', block: 'center'});
+                                const frameTarget = match.closest('[class*="select"], [class*="field"]') || match;
+                                frameTarget.style.outline = '2px solid #10b981';
+                                frameTarget.style.outlineOffset = '2px';
+                                frameTarget.style.backgroundColor = 'rgba(16, 185, 129, 0.08)';
+                                if (match.type === 'checkbox' || match.type === 'radio') {
+                                    const vNorm = norm(valText);
+                                    const group = match.name ? Array.from(document.querySelectorAll('input[name="' + CSS.escape(match.name) + '"]')) : [match];
+                                    for (const optEl of group) {
+                                        const optLbl = norm(optEl.closest('label')?.innerText || optEl.value);
+                                        if (optLbl === vNorm || optLbl.includes(vNorm) || vNorm.includes(optLbl)) {
+                                            optEl.checked = true;
+                                            optEl.dispatchEvent(new Event('change', {bubbles: true}));
+                                            break;
+                                        }
+                                    }
+                                } else if (match.tagName === 'SELECT') {
                                     const vNorm = norm(valText);
                                     const opt = Array.from(match.options).find(o => norm(o.text) === vNorm || norm(o.value) === vNorm || norm(o.text).includes(vNorm));
-                                    if (opt) match.value = opt.value;
+                                    if (opt) setNativeValue(match, opt.value);
                                 } else {
-                                    match.value = valText;
+                                    setNativeValue(match, valText);
                                 }
                                 match.dispatchEvent(new Event('input', {bubbles: true}));
                                 match.dispatchEvent(new Event('change', {bubbles: true}));
+                                if (match.getAttribute('role') === 'combobox') {
+                                    const box = match.closest('[class*="control"]') || match.parentElement;
+                                    if (box) {
+                                        let chip = box.querySelector('[data-jobmate-chip]');
+                                        if (!chip) {
+                                            chip = document.createElement('span');
+                                            chip.setAttribute('data-jobmate-chip', '1');
+                                            chip.style.cssText = 'margin-left:8px;font:600 11px/1.2 system-ui;color:#059669;background:#ecfdf5;border:1px solid #34d399;border-radius:999px;padding:2px 8px;';
+                                            box.appendChild(chip);
+                                        }
+                                        chip.textContent = valText;
+                                    }
+                                }
                                 return true;
                             }""",
                             [lbl, val, ftype],
@@ -417,32 +555,41 @@ def capture_live_fill_preview(ats: str, destination: str, proposed_fields: list[
                     applied = False
                 if applied:
                     filled_names.append(lbl or ftype)
-                    if on_frame and (len(filled_names) % 2 == 1 or idx == len(fill_targets) - 1):
+                    val_preview = item["attachment"] or val[:48]
+                    _inject_agent_hud(page, "filling_field", f"Filled {len(filled_names)}/{len(fill_targets)}: {lbl or ftype}", val_preview)
+                    if on_frame and len(filled_names) <= 10:
                         try:
-                            summary_lbl = f"{lbl}: {item['attachment'] or val[:36]}"
-                            on_frame("filling_field", f"Auto-filled {summary_lbl}", page.screenshot(type="jpeg", quality=70))
+                            page.wait_for_timeout(90)
+                            _emit_frame(on_frame, "filling_field", f"Auto-filled {lbl}: {val_preview}", page.screenshot(type="jpeg", quality=70), lbl, val_preview)
                         except Exception:
                             pass
 
-            # Highlight submit gate safely without clicking it
+            # Scroll back cleanly to show filled controls (and highlight Submit gate if visible)
             page.evaluate(
                 """() => {
                     const btn = document.querySelector('button[type="submit"], input[type="submit"]');
                     if (btn) {
                         btn.style.outline = '3px dashed #f59e0b';
                         btn.style.outlineOffset = '4px';
-                        btn.scrollIntoView({block: 'center'});
                     }
+                    const formEl = document.querySelector('#application-form, #application, form');
+                    if (formEl) formEl.scrollIntoView({behavior: 'instant', block: 'start'});
                 }"""
+            )
+            page.wait_for_timeout(120)
+            _inject_agent_hud(
+                page,
+                "submit_gate_paused",
+                f"Paused Safely Before Submit · {len(filled_names)}/{len(fill_targets)} Filled",
+                "Human / Chrome Companion approval required to submit",
             )
             shot = page.screenshot(full_page=False, timeout=5000)
             if len(shot) <= MAX_ARTIFACT_BYTES:
                 filled_png = shot
-            if on_frame:
-                try:
-                    on_frame("submit_gate_paused", f"Paused safely before Submit · {len(filled_names)} fields verified in live DOM", page.screenshot(type="jpeg", quality=72))
-                except Exception:
-                    pass
+            try:
+                _emit_frame(on_frame, "submit_gate_paused", f"Paused safely before Submit · {len(filled_names)} fields verified in live DOM", page.screenshot(type="jpeg", quality=72), "Submit Gate", "Paused safely before Submit")
+            except Exception:
+                pass
         except Exception:
             pass
         finally:

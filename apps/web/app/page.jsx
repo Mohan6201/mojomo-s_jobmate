@@ -1,7 +1,8 @@
 'use client';
 
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { Command, Link2, Radio, Sparkles } from 'lucide-react';
+import { Command, Eye, Link2, Radio, Sparkles } from 'lucide-react';
+import LiveWatchDrawer from './components/LiveWatchDrawer';
 import SummaryPanel from './features/summary/SummaryPanel';
 import QuickSettings from './components/quick-settings';
 import { ActionButton, DialogModal, Pill, ToastProvider, useToast } from './components/ui';
@@ -33,12 +34,41 @@ const pages = {
   Settings: { slug: 'settings', icon: 'settings', panel: SettingsPanel },
 };
 
+const navSections = [
+  { label: 'Command & Pipeline', items: ['Summary', 'Matches', 'Applications', 'Dry runs'] },
+  { label: 'Career Studios', items: ['Résumé Studio', 'LinkedIn Studio', 'Interview Coach'] },
+  { label: 'Workspace', items: ['Updates', 'Profile', 'Settings'] },
+];
+
 const viewFromUrl = () => {
   const slug = new URLSearchParams(window.location.search).get('view');
   return Object.keys(pages).find((view) => pages[view].slug === slug) ?? 'Summary';
 };
 
 export default function Workspace() {
+  function openWatch(runId) {
+    if (runId) setWatchRunId(runId);
+  }
+
+  async function openLatestWatch() {
+    try {
+      const data = await request('/api/dry-runs?limit=15');
+      const runs = data?.runs || [];
+      const active =
+        runs.find((r) => r.state === 'inspecting' || r.state === 'queued') ||
+        runs.find((r) => r.state === 'needs_approval') ||
+        runs[0];
+      if (active?.id) {
+        setWatchRunId(active.id);
+      } else {
+        openPanel('Matches');
+        pushToast('Pick any job card and click Watch & Apply to watch the agent live.', { tone: 'info' });
+      }
+    } catch {
+      openPanel('Dry runs');
+    }
+  }
+
   return (
     <ToastProvider>
       <WorkspaceShell />
@@ -63,6 +93,8 @@ function WorkspaceShell() {
   const [captureNotice, setCaptureNotice] = useState('');
   const [cmdOpen, setCmdOpen] = useState(false);
   const [cmdQuery, setCmdQuery] = useState('');
+  const [watchRunId, setWatchRunId] = useState(null);
+  const [watchRefreshKey, setWatchRefreshKey] = useState(0);
   const { busy, error, act } = useAction();
   const events = useWorkspaceEventsProvider(Boolean(owner?.email));
   const Panel = pages[view].panel;
@@ -118,7 +150,30 @@ function WorkspaceShell() {
       .catch((failure) => {
         if (active) setOwner({ error: failure.message });
       });
-    return () => {
+    function openWatch(runId) {
+    if (runId) setWatchRunId(runId);
+  }
+
+  async function openLatestWatch() {
+    try {
+      const data = await request('/api/dry-runs?limit=15');
+      const runs = data?.runs || [];
+      const active =
+        runs.find((r) => r.state === 'inspecting' || r.state === 'queued') ||
+        runs.find((r) => r.state === 'needs_approval') ||
+        runs[0];
+      if (active?.id) {
+        setWatchRunId(active.id);
+      } else {
+        openPanel('Matches');
+        pushToast('Pick any job card and click Watch & Apply to watch the agent live.', { tone: 'info' });
+      }
+    } catch {
+      openPanel('Dry runs');
+    }
+  }
+
+  return () => {
       active = false;
       window.removeEventListener('popstate', syncView);
       window.removeEventListener('keydown', onShortcut);
@@ -142,6 +197,29 @@ function WorkspaceShell() {
     window.history.pushState(window.history.state, '', url);
     setView(next);
     document.getElementById('workspace-main')?.focus();
+  }
+
+  function openWatch(runId) {
+    if (runId) setWatchRunId(runId);
+  }
+
+  async function openLatestWatch() {
+    try {
+      const data = await request('/api/dry-runs?limit=15');
+      const runs = data?.runs || [];
+      const active =
+        runs.find((r) => r.state === 'inspecting' || r.state === 'queued') ||
+        runs.find((r) => r.state === 'needs_approval') ||
+        runs[0];
+      if (active?.id) {
+        setWatchRunId(active.id);
+      } else {
+        openPanel('Matches');
+        pushToast('Pick any job card and click Watch & Apply to watch the agent live.', { tone: 'info' });
+      }
+    } catch {
+      openPanel('Dry runs');
+    }
   }
 
   return (
@@ -186,17 +264,25 @@ function WorkspaceShell() {
             </button>
           </div>
           <nav id="workspace-navigation" aria-label="Workspace" data-open={menuOpen}>
-            {Object.entries(pages).map(([item, page]) => (
-              <button
-                key={item}
-                type="button"
-                aria-current={view === item ? 'page' : undefined}
-                title={item}
-                onClick={() => openPanel(item)}
-              >
-                <Icon name={page.icon} />
-                <span>{item}</span>
-              </button>
+            {navSections.map((sec) => (
+              <div key={sec.label} className="contents sm:block">
+                <div className="nav-section-label">{sec.label}</div>
+                {sec.items.map((item) => {
+                  const page = pages[item];
+                  return (
+                    <button
+                      key={item}
+                      type="button"
+                      aria-current={view === item ? 'page' : undefined}
+                      title={item}
+                      onClick={() => openPanel(item)}
+                    >
+                      <Icon name={page.icon} />
+                      <span>{item}</span>
+                    </button>
+                  );
+                })}
+              </div>
             ))}
           </nav>
           <div className="account">
@@ -250,6 +336,10 @@ function WorkspaceShell() {
             <div className="header-actions">
               {owner?.email && (
                 <>
+                  <ActionButton size="sm" variant="secondary" type="button" onClick={openLatestWatch} className="whitespace-nowrap">
+                    <Eye className="h-3.5 w-3.5 text-[var(--jm-accent)]" />
+                    <span>Watch Live</span>
+                  </ActionButton>
                   <ActionButton size="sm" variant="secondary" type="button" onClick={() => setCmdOpen(true)} className="whitespace-nowrap">
                     <Command className="h-3.5 w-3.5 shrink-0" />
                     <span>Search / Actions</span>
@@ -279,6 +369,8 @@ function WorkspaceShell() {
               <Suspense fallback={<p className="panel-loading" role="status">Loading {view.toLowerCase()}…</p>}>
                 <Panel
                   openPanel={openPanel}
+                  openWatch={openWatch}
+                  watchRefreshKey={watchRefreshKey}
                   postingDraft={postingDraft}
                   clearPostingDraft={() => setPostingDraft(null)}
                   initialMatchFilter={matchFilter}
@@ -435,6 +527,12 @@ function WorkspaceShell() {
           </div>
         </div>
       </DialogModal>
+      <LiveWatchDrawer
+        runId={watchRunId}
+        onClose={() => setWatchRunId(null)}
+        openPanel={openPanel}
+        onResolved={() => setWatchRefreshKey((k) => k + 1)}
+      />
     </WorkspaceEventsContext.Provider>
   );
 }
