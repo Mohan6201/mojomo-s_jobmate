@@ -73,12 +73,19 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
     scopes: ['preferences'],
     fallbackInterval: 30000,
   });
+  const savedAnswersRes = useLiveResource('/api/dry-runs/saved-answers', {
+    scopes: ['application_dry_runs'],
+    fallbackInterval: 30000,
+  });
   const { busy, error, act } = useAction();
   const { subscribe } = useWorkspaceLive();
   const [selected, select] = useState(null);
   const [reviewOnly, setReviewOnly] = useState(false);
   const [run, setRun] = useState(null);
   const [artifactTab, setArtifactTab] = useState('');
+  const [frameTick, setFrameTick] = useState(0);
+  const [newAnsLabel, setNewAnsLabel] = useState('');
+  const [newAnsValue, setNewAnsValue] = useState('');
   const [status, setStatus] = useState('');
   const [receiptOpen, setReceiptOpen] = useState(false);
 
@@ -99,14 +106,17 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
     const loadDetail = () =>
       request(base)
         .then((data) => {
-          if (active) setRun(data);
+          if (active) {
+            setRun(data);
+            setFrameTick((t) => t + 1);
+          }
         })
         .catch((failure) => {
           if (active) setRun({ error: failure.message });
         });
     loadDetail();
     const unsubscribe = subscribe(['application_dry_runs', 'worker_telemetry', 'tracked_applications'], loadDetail);
-    const intervalMs = activeState === 'queued' || activeState === 'inspecting' ? 1500 : 3500;
+    const intervalMs = activeState === 'queued' || activeState === 'inspecting' ? 900 : 3500;
     const poll = setInterval(() => {
       if (!document.hidden) loadDetail();
     }, intervalMs);
@@ -237,9 +247,11 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
     const activeArtifact =
       artifactTab && artifacts.includes(artifactTab)
         ? artifactTab
-        : artifacts.includes('live_page')
-          ? 'live_page'
-          : artifacts[0] || '';
+        : artifacts.includes('filled_live_page')
+          ? 'filled_live_page'
+          : artifacts.includes('live_page')
+            ? 'live_page'
+            : artifacts[0] || '';
     const missingRequired = reqFields.filter(
       (f) =>
         !(run?.answers || {})[f.id] &&
@@ -574,6 +586,33 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
             </div>
 
             {run.state === 'approved' && <ApprovedAnswers key={run.id} runId={run.id} />}
+            <div className="rounded-xl border border-emerald-500/30 bg-[var(--jm-elevated)] p-3.5 text-xs space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong className="flex items-center gap-1.5 text-[var(--jm-text)]">
+                  <Activity className={`h-4 w-4 ${['queued', 'inspecting'].includes(run.state) ? 'text-amber-400 animate-pulse' : 'text-emerald-400'}`} />
+                  Live Headless Browser Theater &amp; Form-Fill Stream
+                </strong>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Pill tone={['queued', 'inspecting'].includes(run.state) ? 'amber' : 'emerald'}>
+                    {['queued', 'inspecting'].includes(run.state) ? 'Streaming Chromium Frames (900ms)' : 'Live Browser Trace Captured'}
+                  </Pill>
+                  {artifacts.includes('filled_live_page') && (
+                    <Pill tone="lime">Auto-Filled DOM Verified</Pill>
+                  )}
+                </div>
+              </div>
+              <p className="text-[11px] text-[var(--jm-muted)]">
+                Watch headless Chromium navigate, detect employer controls, type your verified answers, attach your résumé, and pause safely at the Submit button (strict read-only network guard blocks accidental submission).
+              </p>
+              {['queued', 'inspecting'].includes(run.state) && (
+                <div className="overflow-hidden rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)]">
+                  <img
+                    src={`${base}/live-frame?t=${frameTick}`}
+                    alt="Live streaming headless Chromium browser"
+                  />
+                </div>
+              )}
+            </div>
             <div className="review-layout">
               <div className="review-evidence space-y-3">
                 {artifacts.length > 0 ? (
@@ -590,11 +629,13 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
                             aria-pressed={activeArtifact === kind}
                             onClick={() => setArtifactTab(kind)}
                           >
-                            {kind === 'live_page'
-                              ? 'Live Employer Page'
-                              : kind === 'fields'
-                                ? 'Field Inventory'
-                                : 'Pre-Fill Summary'}
+                            {kind === 'filled_live_page'
+                              ? 'Live Auto-Fill DOM'
+                              : kind === 'live_page'
+                                ? 'Live Employer Page'
+                                : kind === 'fields'
+                                  ? 'Field Inventory'
+                                  : 'Pre-Fill Summary'}
                           </button>
                         ))}
                       </div>
@@ -603,7 +644,7 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
                       <div className="overflow-hidden rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)]">
                         <img
                           loading="lazy"
-                          src={`${base}/artifacts/${activeArtifact}?v=${run.review_version}`}
+                          src={`${base}/artifacts/${activeArtifact}?v=${run.review_version}&t=${frameTick}`}
                           alt={`${activeArtifact} screenshot`}
                         />
                       </div>
@@ -720,10 +761,25 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
     <div className="space-y-4">
       <PanelBar
         title="Application Autopilot & Previews"
-        description="Configure Autopilot vs Guided Review, inspect employer forms, and generate AI-grounded screening answers."
+        description="Configure Autopilot vs Guided Review, watch live headless browser fills, and auto-reuse verified screening answers."
       >
         <ActionButton size="sm" loading={busy} onClick={runAutopilotSweep}>
           <Zap className="h-3.5 w-3.5" /> Run Autopilot Queue
+        </ActionButton>
+        <ActionButton
+          size="sm"
+          variant="secondary"
+          loading={busy}
+          onClick={() =>
+            act(async () => {
+              setStatus('');
+              const res = await request('/api/dry-runs/recheck-paused', 'POST');
+              await list.refresh();
+              setStatus(`Re-evaluated ${res.checked} paused app(s): updated ${res.updated}, auto-approved ${res.approved}.`);
+            })
+          }
+        >
+          <Sparkles className="h-3.5 w-3.5" /> Auto-Resolve Paused Apps
         </ActionButton>
         <button type="button" className="secondary" disabled={busy || list.refreshing} onClick={() => act(list.refresh)}>
           <Icon name="refresh" /> Refresh
@@ -756,6 +812,79 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
           </div>
         </div>
       </GlassCard>
+
+      <details className="rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-3.5 text-xs">
+        <summary className="cursor-pointer font-semibold text-[var(--jm-text)]">
+          Reusable Screening Answer Bank ({savedAnswersRes.data?.answers?.length ?? 0} auto-saved answers)
+        </summary>
+        <div className="mt-3 space-y-2.5">
+          <p className="text-[11px] text-[var(--jm-muted)]">
+            Every non-sensitive screening answer you approve is auto-saved here and reused on future forms so Autopilot never pauses twice on the same question.
+          </p>
+          <form
+            className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]"
+            onSubmit={(e) => {
+              e.preventDefault();
+              act(async () => {
+                await request('/api/dry-runs/saved-answers', 'PUT', {
+                  question_label: newAnsLabel.trim(),
+                  answer: newAnsValue.trim(),
+                });
+                setNewAnsLabel('');
+                setNewAnsValue('');
+                await savedAnswersRes.refresh();
+                setStatus('Saved reusable screening answer.');
+              });
+            }}
+          >
+            <input
+              required
+              value={newAnsLabel}
+              onChange={(e) => setNewAnsLabel(e.target.value)}
+              placeholder="Question (e.g. How did you hear about this job?)"
+              className="rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+            />
+            <input
+              required
+              value={newAnsValue}
+              onChange={(e) => setNewAnsValue(e.target.value)}
+              placeholder="Saved answer (e.g. Company Careers Page)"
+              className="rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+            />
+            <ActionButton size="sm" type="submit" loading={busy}>
+              Save Answer
+            </ActionButton>
+          </form>
+          {!!savedAnswersRes.data?.answers?.length && (
+            <ul className="max-h-44 space-y-1.5 overflow-y-auto">
+              {savedAnswersRes.data.answers.map((item) => (
+                <li
+                  key={item.question_key}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] px-2.5 py-1.5"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-[var(--jm-text)]">{item.question_label}</div>
+                    <div className="truncate text-[11px] text-emerald-400">{item.answer}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="quiet text-[11px]"
+                    disabled={busy}
+                    onClick={() =>
+                      act(async () => {
+                        await request(`/api/dry-runs/saved-answers/${encodeURIComponent(item.question_key)}`, 'DELETE');
+                        await savedAnswersRes.refresh();
+                      })
+                    }
+                  >
+                    Remove
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </details>
 
       <div className="segmented" role="group" aria-label="Preview filter">
         <button type="button" aria-pressed={!reviewOnly} onClick={() => setReviewOnly(false)}>

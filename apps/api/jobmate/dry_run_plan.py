@@ -218,10 +218,32 @@ def _prior_employer_proposal(lower: str, options: list[str], confirmed_employers
     return match_option(options, "yes" if worked_there else "no")
 
 
-def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, uploaded_resume=None, job=None):
+def normalize_question_key(label: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", str(label or "").strip().rstrip("*:?").casefold())
+    return " ".join(cleaned.split())[:160]
+
+
+def is_reusable_screening_question(field: dict) -> bool:
+    label = str(field.get("label") or "")
+    low = label.casefold()
+    ftype = str(field.get("type") or "")
+    if ftype in {"file", "password", "hidden", "email", "tel"}:
+        return False
+    if field.get("source") == "handoff_required" or any(term in low for term in SENSITIVE_LABELS):
+        return False
+    norm = normalize_question_key(label)
+    if norm in {"first name", "last name", "full name", "preferred name", "name", "email", "phone", "resume", "resume cv", "cover letter"}:
+        return False
+    if len(norm) < 4:
+        return False
+    return True
+
+
+def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, uploaded_resume=None, job=None, saved_answers=None):
     prefs = preferences or {}
     det = details or {}
     resume_meta = uploaded_resume or {}
+    saved_map = {normalize_question_key(k): str(v).strip() for k, v in (saved_answers or {}).items() if str(v or "").strip()}
     target_country = _infer_job_country(job, det, prefs)
     auth_list = _normalized_authorizations(prefs, target_country)
     confirmed_employers = _confirmed_employers(det, facts)
@@ -333,6 +355,8 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
                 kind = "city"
             elif "country of residence" in lower or lower == "country":
                 kind = "country"
+            elif any(w in lower for w in ("primary residence", "home address", "residential address", "current address")):
+                kind = "current_location"
             elif lower.startswith("name as per") or lower == "legal name":
                 kind = "name"
         proposed = values.get(kind) if kind and field["type"] not in REVIEW_ONLY else None
@@ -346,27 +370,55 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
         )
         adjustment = None
         label_words = " ".join(re.findall(r"[a-z]+", lower))
+        q_key = normalize_question_key(label)
         answer_key = answer_fields.get(lower.rstrip("?"))
 
-        if prefs.get("reuse_answers") and answer_key and field["type"] in {"text", "textarea"}:
+        if proposed is None and q_key in saved_map and field["type"] not in {"hidden", "password", "submit", "button", "reset", "image", "file"}:
+            saved_val = saved_map[q_key]
+            if field["type"] in {"select", "radio", "checkbox"} and options:
+                matched_saved = match_option(options, saved_val)
+                if matched_saved is not None:
+                    proposed = matched_saved
+                    source_kind = "saved_answer"
+            else:
+                proposed = saved_val[:1200]
+                source_kind = "saved_answer"
+
+        if proposed is None and prefs.get("reuse_answers") and answer_key and field["type"] in {"text", "textarea"}:
             proposed = prefs.get(answer_key, "").strip() or None
             source_kind = "saved_preference"
-        elif proposed is None and prefs.get("notice_days") is not None and "notice" in lower and field["type"] in {"text", "number", "select"}:
-            val_str = str(prefs["notice_days"])
-            proposed = match_option(options, val_str) if field["type"] == "select" and options else val_str
-            source_kind = "saved_preference"
-        elif proposed is None and "salary" in lower and prefs.get("expected_salary") and field["type"] in {"text", "number"}:
-            sal = prefs["expected_salary"]
-            proposed = str(sal["amount"]) if field["type"] == "number" else f"{sal['amount']} {sal.get('currency', '')}/{sal.get('period', 'year')}".strip()
-            source_kind = "saved_preference"
+        elif proposed is None and prefs.get("notice_days") is not None and any(w in lower for w in ("notice", "how soon can you start", "earliest start", "availability to join")) and field["type"] in {"text", "number", "select", "radio"}:
+            n_days = int(prefs["notice_days"])
+            if field["type"] in {"select", "radio"} and options:
+                candidates = ("Immediate", "Immediately", "0 days", "Available now") if n_days == 0 else (f"{n_days} days", "1 month" if n_days <= 30 else "2 months" if n_days <= 60 else "3 months")
+                for cand in candidates:
+                    proposed = match_option(options, cand)
+                    if proposed is not None:
+                        break
+            else:
+                proposed = "Immediate" if (n_days == 0 and field["type"] == "text") else str(n_days)
+            if proposed is not None:
+                source_kind = "saved_preference"
+        elif proposed is None and any(w in lower for w in ("expected salary", "expected ctc", "desired salary", "desired compensation", "salary expectation", "target compensation")) and (prefs.get("expected_salary") or prefs.get("minimum_salary")) and field["type"] in {"text", "number"}:
+            sal = prefs.get("expected_salary") or prefs.get("minimum_salary")
+            amt = sal.get("amount") if sal.get("amount") is not None else sal.get("annual_amount")
+            if amt is not None:
+                proposed = str(amt) if field["type"] == "number" else f"{amt} {sal.get('currency', 'INR')}/{sal.get('period', 'year')}".strip()
+                source_kind = "saved_preference"
+        elif proposed is None and any(w in lower for w in ("current salary", "current ctc", "present ctc")) and prefs.get("current_salary") and field["type"] in {"text", "number"}:
+            sal = prefs["current_salary"]
+            amt = sal.get("amount") if sal.get("amount") is not None else sal.get("annual_amount")
+            if amt is not None:
+                proposed = str(amt) if field["type"] == "number" else f"{amt} {sal.get('currency', 'INR')}/{sal.get('period', 'year')}".strip()
+                source_kind = "saved_preference"
         elif (field["type"] == "number" and label_words in TOTAL_EXPERIENCE_LABELS) or (
             field["type"] in {"number", "text"}
             and any(phrase in label_words for phrase in ("total years of professional work experience", "years of professional work experience", "total years of experience"))
         ):
             source_kind = "experience_years"
             proposed, adjustment = experience_proposal(values.get("experience_years"), field)
-        elif proposed is None and field["type"] in {"select", "radio"} and options:
-            if any(w in lower for w in ("authorized to work", "legally authorized", "eligible to work")):
+        elif proposed is None and field["type"] in {"select", "radio", "checkbox"} and options:
+            if any(w in lower for w in ("authorized to work", "legally authorized", "eligible to work", "legal right to work", "right to work in the country")):
                 for auth in auth_list:
                     c_low = (auth.get("country") or "").casefold()
                     country_matches = (
@@ -378,7 +430,7 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
                         proposed = match_option(options, auth["authorized"])
                         source_kind = "saved_preference"
                         break
-            elif "sponsor" in lower and any(w in lower for w in ("require", "need", "visa", "employment", "work", "immigration", "future")):
+            elif any(w in lower for w in ("sponsor", "work permit", "right to work support")) or ("visa" in lower and any(w in lower for w in ("require", "need", "support", "employment", "future"))):
                 asks_future = "future" in lower or "later" in lower
                 for auth in auth_list:
                     now_val = auth.get("sponsorship_now")
@@ -394,11 +446,30 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
             elif "relocat" in lower and prefs.get("open_to_relocate") in {True, False}:
                 proposed = match_option(options, "yes" if prefs["open_to_relocate"] else "no")
                 source_kind = "saved_preference"
+            elif any(w in lower for w in ("stay up to date", "receive alerts", "similar jobs", "talent community", "marketing communications", "newsletter")):
+                opt_no = match_option(options, "no")
+                if opt_no is not None:
+                    proposed = opt_no
+                    source_kind = "saved_preference"
+            elif any(w in lower for w in ("how did you hear", "how did you learn", "where did you hear")):
+                pref_disc = (prefs.get("discovery_answer") or "").strip()
+                for cand in ([pref_disc] if pref_disc else []) + ["Careers Page", "Company Careers Page", "Job Board", "LinkedIn", "Other"]:
+                    matched = match_option(options, cand)
+                    if matched is not None:
+                        proposed = matched
+                        source_kind = "saved_preference"
+                        break
+            elif len(options) == 1 and any(w in lower for w in ("privacy policy", "confidential", "terms", "data protection")) and any(w in options[0].casefold() for w in ("agree", "acknowledge", "confirm", "accept")):
+                proposed = options[0]
+                source_kind = "saved_preference"
             else:
                 prior_ans = _prior_employer_proposal(lower, options, confirmed_employers, job)
                 if prior_ans is not None:
                     proposed = prior_ans
                     source_kind = "profile_details"
+        elif proposed is None and field["type"] in {"text", "textarea"} and any(w in lower for w in ("how did you hear", "how did you learn", "where did you hear")):
+            proposed = (prefs.get("discovery_answer") or "").strip() or "Company Careers Page"
+            source_kind = "saved_preference"
 
         resolved_source = source_kind if proposed is not None else None
         entry = {

@@ -41,7 +41,15 @@ class BoardPatch(StrictModel):
 
 
 class PackApplyIn(StrictModel):
-    pack_id: Literal["chennai_india_devops", "remote_feeds_pack", "cloud_devops", "fullstack_product", "ai_data", "security_qa"]
+    pack_id: Literal[
+        "chennai_india_devops",
+        "india_mncs_gcc",
+        "remote_feeds_pack",
+        "cloud_devops",
+        "fullstack_product",
+        "ai_data",
+        "security_qa",
+    ]
 
 
 @router.get("/recommended")

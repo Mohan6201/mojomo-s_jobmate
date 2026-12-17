@@ -4,11 +4,13 @@ from jobmate.dry_run_plan import (
     compute_run_progress,
     inspection_target,
     is_autopilot_eligible,
+    is_reusable_screening_question,
     propose,
     resume_draft,
     reviewed_answers,
     validate_run_preferences,
 )
+from jobmate.outreach_routes import PREBUILT_EMAIL_SCENARIOS, _build_scenario_template
 
 
 class DryRunPlanTests(unittest.TestCase):
@@ -261,3 +263,53 @@ class DryRunPlanTests(unittest.TestCase):
             job={"company": "MongoDB", "title": "Cloud Engineer", "locations": ["New York, NY"]},
         )
         self.assertEqual(us_res[0]["proposal"], "Yes")
+
+    def test_saved_answers_notice_opt_ins_discovery_and_prebuilt_emails(self):
+        fields = [
+            {"label": "Would you like to stay up to date with MongoDB Culture?", "type": "select", "required": False, "options": ["Yes", "No"]},
+            {"label": "How did you learn about this job?", "type": "checkbox", "required": True, "options": ["Other", "Linkedin", "Glassdoor"]},
+            {"label": "What is your notice period?", "type": "select", "required": True, "options": ["Immediate", "30 days", "60 days"]},
+            {"label": "Expected CTC", "type": "number", "required": True},
+            {"label": "Custom security policy question", "type": "select", "required": True, "options": ["Agree", "Decline"]},
+            {"label": "Do you, now or in the future, require a work permit, visa, or additional right to work support?", "type": "select", "required": True, "options": ["Yes", "No"]},
+            {"label": "Zscaler Privacy Policy", "type": "checkbox", "required": True, "options": ["I Agree"]},
+        ]
+        proposals = propose(
+            fields,
+            [{"kind": "name", "value": "Mohan"}],
+            preferences={
+                "notice_days": 0,
+                "minimum_salary": {"currency": "INR", "annual_amount": 1800000},
+                "work_authorization": [{"country": "IN", "status": "authorized"}],
+            },
+            saved_answers={"Custom security policy question": "Agree"},
+            job={"company": "Zscaler (India)", "title": "SRE", "locations": ["Bengaluru, India"]},
+        )
+        self.assertEqual(proposals[0]["proposal"], "No")
+        self.assertEqual(proposals[1]["proposal"], "Linkedin")
+        self.assertEqual(proposals[2]["proposal"], "Immediate")
+        self.assertEqual(proposals[3]["proposal"], "1800000")
+        self.assertEqual(proposals[4]["proposal"], "Agree")
+        self.assertEqual(proposals[4]["source"], "saved_answer")
+        self.assertEqual(proposals[5]["proposal"], "No")
+        self.assertEqual(proposals[6]["proposal"], "I Agree")
+
+        self.assertTrue(is_reusable_screening_question({"label": "Expected CTC", "type": "text"}))
+        self.assertFalse(is_reusable_screening_question({"label": "Gender", "type": "select", "source": "handoff_required"}))
+        self.assertFalse(is_reusable_screening_question({"label": "First Name", "type": "text"}))
+
+        tpl = _build_scenario_template(
+            PREBUILT_EMAIL_SCENARIOS[0]["id"],
+            sender="Mohana Srinivasan",
+            headline="Senior DevOps Engineer",
+            years="5",
+            skills=["AWS", "Kubernetes", "Terraform"],
+            notice_days=0,
+            location_str="Chennai Hybrid, Bengaluru Hybrid",
+            company="Freshworks",
+            role_title="Senior SRE",
+            recipient_name="Priya",
+        )
+        self.assertIn("Freshworks", tpl["subject"])
+        self.assertIn("immediate onboarding", tpl["body"])
+        self.assertIn("Kubernetes", tpl["body"])

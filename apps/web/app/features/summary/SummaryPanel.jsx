@@ -460,6 +460,22 @@ export default function SummaryPanel({ openPanel }) {
                 <Pill tone="amber">Review {runCounts.needs_approval ?? 0}</Pill>
                 <Pill tone="emerald">Approved {runCounts.approved ?? 0}</Pill>
                 {(runCounts.failed ?? 0) > 0 && <Pill tone="rose">Failed {runCounts.failed}</Pill>}
+                {(runCounts.needs_approval ?? 0) > 0 && (
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    loading={autoBusy}
+                    onClick={() =>
+                      autoAct(async () => {
+                        const res = await request('/api/dry-runs/recheck-paused', 'POST');
+                        await refresh();
+                        setAutoStatus(`Re-evaluated ${res.checked} paused app(s): updated ${res.updated}, auto-approved ${res.approved}.`);
+                      })
+                    }
+                  >
+                    Resolve Paused
+                  </ActionButton>
+                )}
               </div>
             </div>
             {pipelineRuns.length === 0 ? (
@@ -504,7 +520,7 @@ export default function SummaryPanel({ openPanel }) {
                             className="quiet text-[11px]"
                             onClick={() => openPanel('Dry runs', { runId: run.id })}
                           >
-                            Preview &amp; Activity
+                            {['queued', 'inspecting'].includes(effectiveState) ? 'Watch Live Browser' : 'Preview & Activity'}
                           </button>
                         </div>
                       </div>

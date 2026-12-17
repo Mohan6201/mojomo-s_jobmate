@@ -6,13 +6,14 @@ from email.utils import parsedate_to_datetime
 import hashlib
 from html import unescape
 from html.parser import HTMLParser
+import http.cookiejar
 import json
 import re
 from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import xml.etree.ElementTree as ET
 
 MAX_RESPONSE = 24 * 1024 * 1024
@@ -461,15 +462,34 @@ def fetch(board: Board, contact: str, proxy: str | None = None):
             raise InvalidFeed("Workday host must end with .myworkdayjobs.com")
         url = FEEDS["workday"].format(host=host, tenant=quote(tenant, safe=""), site=quote(site, safe=""))
         honor_robots(opener, url, agent)
+        wd_opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()), ProxyHandler(proxies), NoRedirects())
+        wd_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        try:
+            wd_opener.open(
+                Request(f"https://{host}/en-US/{quote(site, safe='')}", headers={"User-Agent": wd_agent}),
+                timeout=10,
+            ).read(2048)
+        except Exception:
+            pass
         postings: list[dict] = []
         total = 0
-        for offset in (0, 20, 40):
+        for offset in (0, 20):
             if offset > 0:
-                sleep(0.6)
+                sleep(0.9)
             body = json.dumps({"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": search_text}).encode("utf-8")
-            req = Request(url, data=body, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": agent})
+            req = Request(
+                url,
+                data=body,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "User-Agent": wd_agent,
+                    "Origin": f"https://{host}",
+                    "Referer": f"https://{host}/en-US/{quote(site, safe='')}",
+                },
+            )
             try:
-                page = _read_json(opener, req)
+                page = _read_json(wd_opener, req)
             except HTTPError as err:
                 if err.code == 429 and postings:
                     break
@@ -479,24 +499,32 @@ def fetch(board: Board, contact: str, proxy: str | None = None):
             total = int(page.get("total") or 0)
             batch = page.get("jobPostings") or []
             postings.extend(batch)
-            if not batch or len(postings) >= min(60, total or len(postings)):
+            if not batch or len(postings) >= min(40, total or len(postings)):
                 break
-        # Enrich up to 6 relevant Workday postings gently (with 0.6s spacing) to avoid Workday 429 limits.
+        # Enrich up to 4 relevant Workday postings gently (0.8s spacing) to stay safely under Workday limits.
         enriched_wd = 0
         for item in postings:
-            if enriched_wd >= 6:
+            if enriched_wd >= 4:
                 break
             ext_path = item.get("externalPath")
             if not isinstance(ext_path, str) or not ext_path.startswith("/"):
                 continue
             blob = f"{item.get('title', '')} {item.get('locationsText', '')}".casefold()
-            if not any(kw in blob for kw in ("chennai", "india", "bengaluru", "bangalore", "remote", "devops", "sre", "cloud", "linux", "platform", "infrastructure")):
+            if not any(kw in blob for kw in ("chennai", "india", "bengaluru", "bangalore", "remote", "devops", "sre", "cloud", "linux", "platform", "infrastructure", "software", "engineer")):
                 continue
             try:
-                sleep(0.6)
+                sleep(0.8)
                 det_url = f"https://{host}/wday/cxs/{quote(tenant, safe='')}/{quote(site, safe='')}{ext_path}"
-                det_req = Request(det_url, headers={"Accept": "application/json", "User-Agent": agent})
-                det_json = _read_json(opener, det_req, timeout=10)
+                det_req = Request(
+                    det_url,
+                    headers={
+                        "Accept": "application/json",
+                        "User-Agent": wd_agent,
+                        "Origin": f"https://{host}",
+                        "Referer": f"https://{host}/en-US/{quote(site, safe='')}",
+                    },
+                )
+                det_json = _read_json(wd_opener, det_req, timeout=10)
                 if isinstance(det_json, dict) and isinstance(det_json.get("jobPostingInfo"), dict):
                     item["_detail"] = det_json["jobPostingInfo"]
                     enriched_wd += 1

@@ -13,6 +13,9 @@ from .dry_run_plan import (
     SENSITIVE_LABELS,
     compute_run_progress,
     inspection_target,
+    is_autopilot_eligible,
+    is_reusable_screening_question,
+    normalize_question_key,
     propose,
     reviewed_answers,
     validate_run_preferences,
@@ -46,6 +49,52 @@ class PreviewControl(StrictModel):
 class ResumeChoiceIn(StrictModel):
     resume_mode: Literal["uploaded", "studio_pdf", "tailored_pdf"]
     resume_document_id: UUID | None = None
+
+
+class SavedAnswerIn(StrictModel):
+    question_label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=220)]
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+class ExploreRunIn(StrictModel):
+    job_id: int | None = Field(default=None, ge=1)
+
+
+def _image_media_type(data: bytes) -> str:
+    return "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"
+
+
+def _load_saved_answers(db, owner_id: int) -> dict[str, str]:
+    rows = db.execute(
+        "SELECT question_key, answer FROM owner_saved_answers WHERE owner_id = %s",
+        (owner_id,),
+    ).fetchall()
+    return {r["question_key"]: r["answer"] for r in rows}
+
+
+def _persist_reusable_answers(db, owner_id: int, fields: list[dict], answers: dict[str, str], source: str = "owner_saved") -> int:
+    saved = 0
+    for field in fields or []:
+        fid = str(field.get("id") or "")
+        ans = str((answers or {}).get(fid) or "").strip()
+        if not ans or not is_reusable_screening_question(field):
+            continue
+        q_label = str(field.get("label") or "").strip().rstrip("*:").strip()
+        q_key = normalize_question_key(q_label)
+        if not q_key:
+            continue
+        db.execute(
+            """INSERT INTO owner_saved_answers (owner_id, question_key, question_label, answer, source, updated_at)
+               VALUES (%s, %s, %s, %s, %s, now())
+               ON CONFLICT (owner_id, question_key) DO UPDATE SET
+                   question_label = excluded.question_label,
+                   answer = excluded.answer,
+                   source = excluded.source,
+                   updated_at = now()""",
+            (owner_id, q_key, q_label[:220], ans[:2000], source[:40]),
+        )
+        saved += 1
+    return saved
 
 
 @router.get("/control", response_model=PreviewControl)
@@ -120,6 +169,131 @@ def enqueue(owner: Owner, job_id: int = Query(ge=1)):
         if not row:
             raise HTTPException(409, "A dry run is already active for this job")
         return row
+
+
+@router.get("/saved-answers")
+def list_saved_answers(owner: Owner):
+    with connect() as db:
+        rows = db.execute(
+            """SELECT question_key, question_label, answer, source, updated_at
+               FROM owner_saved_answers
+               WHERE owner_id = %s
+               ORDER BY updated_at DESC""",
+            (owner,),
+        ).fetchall()
+    return {"answers": rows}
+
+
+@router.put("/saved-answers", dependencies=MUTATION)
+def upsert_saved_answer(owner: Owner, data: SavedAnswerIn):
+    q_key = normalize_question_key(data.question_label)
+    if len(q_key) < 2:
+        raise HTTPException(400, "Enter a valid screening question label")
+    with connect() as db:
+        row = db.execute(
+            """INSERT INTO owner_saved_answers (owner_id, question_key, question_label, answer, source, updated_at)
+               VALUES (%s, %s, %s, %s, 'owner_saved', now())
+               ON CONFLICT (owner_id, question_key) DO UPDATE SET
+                   question_label = excluded.question_label,
+                   answer = excluded.answer,
+                   source = 'owner_saved',
+                   updated_at = now()
+               RETURNING question_key, question_label, answer, source, updated_at""",
+            (owner, q_key, data.question_label[:220], data.answer[:2000]),
+        ).fetchone()
+    return row
+
+
+@router.delete("/saved-answers/{question_key}", dependencies=MUTATION, status_code=204)
+def delete_saved_answer(owner: Owner, question_key: str):
+    with connect() as db:
+        row = db.execute(
+            "DELETE FROM owner_saved_answers WHERE owner_id = %s AND question_key = %s RETURNING question_key",
+            (owner, question_key),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Saved answer not found")
+
+
+@router.post("/recheck-paused", dependencies=MUTATION)
+def recheck_paused_runs(owner: Owner):
+    """Re-evaluate all paused (needs_approval) dry runs with updated profile facts, sponsorship rules, prior-employer checks, and saved answers."""
+    resolved_runs = 0
+    promoted_runs = 0
+    with connect() as db:
+        inputs = current_inputs(db, owner)
+        if not inputs:
+            raise HTTPException(409, "Approve a profile first")
+        revision, facts, prefs, digest = inputs
+        details = load_effective_details(db, owner, facts)
+        saved_map = _load_saved_answers(db, owner)
+        uploaded = db.execute(
+            """SELECT id, filename, content_type, (file_bytes IS NOT NULL) AS has_file
+               FROM resume_uploads
+               WHERE owner_id = %s
+               ORDER BY uploaded_at DESC LIMIT 1""",
+            (owner,),
+        ).fetchone() or {}
+        auto_mode = prefs.get("automation_mode", "review")
+        paused_rows = db.execute(
+            """SELECT r.id, r.fields, r.answers, r.state, r.reason, j.company, j.title, j.locations
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               WHERE r.owner_id = %s AND r.state = 'needs_approval'
+               FOR UPDATE OF r""",
+            (owner,),
+        ).fetchall()
+        for run in paused_rows:
+            fields = list(run["fields"] or [])
+            if not fields:
+                continue
+            answers = dict(run["answers"] or {})
+            re_proposed = propose(
+                fields,
+                facts,
+                prefs,
+                details=details,
+                uploaded_resume=dict(uploaded),
+                job=dict(run),
+                saved_answers=saved_map,
+            )
+            changed = False
+            for idx, (orig, prop) in enumerate(zip(fields, re_proposed)):
+                fid = str(orig.get("id") or idx + 1)
+                if orig.get("type") == "file" and prop.get("attachment_ready") and not orig.get("attachment_ready"):
+                    orig["attachment_ready"] = True
+                    orig["attachment_filename"] = prop.get("attachment_filename")
+                    orig["source"] = prop.get("source")
+                    changed = True
+                elif not (answers.get(fid) or "").strip() and prop.get("proposal"):
+                    answers[fid] = prop["proposal"]
+                    orig["proposal"] = prop["proposal"]
+                    orig["source"] = prop.get("source")
+                    changed = True
+            ok, auto_reason = is_autopilot_eligible(fields, answers)
+            next_state = "approved" if (ok and auto_mode == "autopilot") else "needs_approval"
+            next_reason = auto_reason if next_state == "approved" else (run["reason"] if ok else f"Autopilot paused: {auto_reason}")
+            if changed or next_state != run["state"] or next_reason != run["reason"]:
+                db.execute(
+                    """UPDATE application_dry_runs
+                       SET state = %s, reason = %s, fields = %s, answers = %s,
+                           review_version = review_version + 1, updated_at = now(),
+                           audit = audit || jsonb_build_array(jsonb_build_object('event', %s::text, 'detail', %s::text, 'at', now()))
+                       WHERE id = %s""",
+                    (
+                        next_state,
+                        next_reason,
+                        Jsonb(fields),
+                        Jsonb(answers),
+                        "autopilot_approved" if next_state == "approved" else "answers_rechecked",
+                        next_reason[:180],
+                        run["id"],
+                    ),
+                )
+                resolved_runs += 1
+                if next_state == "approved":
+                    promoted_runs += 1
+    return {"checked": len(paused_rows), "updated": resolved_runs, "approved": promoted_runs}
 
 
 @router.get("")
@@ -309,7 +483,7 @@ def download_run_resume(owner: Owner, run_id: UUID):
 
 
 @router.get("/{run_id}/artifacts/{kind}")
-def read_artifact(owner: Owner, run_id: UUID, kind: Literal["fields", "preview", "live_page"]):
+def read_artifact(owner: Owner, run_id: UUID, kind: Literal["fields", "preview", "live_page", "filled_live_page"]):
     with connect() as db:
         artifact = db.execute(
             """SELECT artifact.image FROM dry_run_artifacts AS artifact
@@ -319,7 +493,78 @@ def read_artifact(owner: Owner, run_id: UUID, kind: Literal["fields", "preview",
         ).fetchone()
         if not artifact:
             raise HTTPException(404, "Artifact not found")
-        return Response(bytes(artifact["image"]), media_type="image/png")
+        raw = bytes(artifact["image"])
+        return Response(raw, media_type=_image_media_type(raw), headers={"Cache-Control": "no-store"})
+
+
+@router.get("/{run_id}/live-frame")
+def read_live_frame(owner: Owner, run_id: UUID):
+    """Serve the newest live headless browser frame (auto-filled live page first, then scanning page, then rendered preview)."""
+    with connect() as db:
+        rows = db.execute(
+            """SELECT artifact.kind, artifact.image
+               FROM dry_run_artifacts AS artifact
+               JOIN application_dry_runs AS run ON run.id = artifact.run_id
+               WHERE run.owner_id = %s AND run.id = %s
+                 AND artifact.kind IN ('filled_live_page', 'live_page', 'preview', 'fields')""",
+            (owner, run_id),
+        ).fetchall()
+    by_kind = {r["kind"]: bytes(r["image"]) for r in rows}
+    for kind in ("filled_live_page", "live_page", "preview", "fields"):
+        if kind in by_kind:
+            raw = by_kind[kind]
+            return Response(raw, media_type=_image_media_type(raw), headers={"Cache-Control": "no-store"})
+    raise HTTPException(404, "No browser preview frames captured yet")
+
+
+@router.get("/{run_id}/live-trace")
+def read_live_trace(owner: Owner, run_id: UUID):
+    """Return live headless action trace, artifacts available, and form-filling progress for real-time theater view."""
+    with connect() as db:
+        run = db.execute(
+            """SELECT r.id, r.state, r.reason, r.destination, r.ats_type, r.fields, r.answers,
+                      r.audit, r.diagnostics, r.preflight, r.updated_at,
+                      j.company, j.title,
+                      tracked.state AS tracked_state, tracked.receipt_ref
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               LEFT JOIN LATERAL (
+                   SELECT t.state, t.receipt_ref FROM tracked_applications t
+                   WHERE t.owner_id = %s AND t.company_title_hash = j.company_title_hash
+                   ORDER BY t.updated_at DESC LIMIT 1
+               ) tracked ON true
+               WHERE r.id = %s AND r.owner_id = %s""",
+            (owner, run_id, owner),
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Dry run not found")
+        kinds = [
+            r["kind"]
+            for r in db.execute("SELECT kind FROM dry_run_artifacts WHERE run_id = %s", (run_id,)).fetchall()
+        ]
+    prog = compute_run_progress(
+        state=run["state"],
+        audit=run.get("audit"),
+        fields=run.get("fields"),
+        answers=run.get("answers"),
+        tracked_state=run.get("tracked_state"),
+        receipt_ref=run.get("receipt_ref"),
+    )
+    return {
+        "id": run["id"],
+        "company": run["company"],
+        "title": run["title"],
+        "ats_type": run["ats_type"],
+        "destination": run["destination"],
+        "state": run["state"],
+        "reason": run["reason"],
+        "audit": run.get("audit") or [],
+        "diagnostics": run.get("diagnostics") or {},
+        "preflight": run.get("preflight") or {},
+        "artifacts": kinds,
+        "updated_at": run["updated_at"],
+        **prog,
+    }
 
 
 @router.post("/{run_id}/fill", dependencies=MUTATION)
@@ -397,6 +642,8 @@ def review_run(owner: Owner, run_id: UUID, review: Review):
             answers = reviewed_answers(run["fields"], run["answers"], review.answers, review.approved)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        if review.approved:
+            _persist_reusable_answers(db, owner, list(run["fields"] or []), answers, source="owner_reviewed")
         state = "approved" if review.approved else "rejected"
         return db.execute(
             """UPDATE application_dry_runs SET state = %s, answers = %s, review_version = review_version + 1,
@@ -559,6 +806,7 @@ def ai_suggest_answers(owner: Owner, run_id: UUID):
         ).fetchone()
         facts = (rev or {}).get("facts") or []
         details = load_effective_details(db, owner, facts)
+        saved_map = _load_saved_answers(db, owner)
         inputs = current_inputs(db, owner)
         prefs = inputs[2] if inputs else {}
         llm_cfg = resolve_llm_config(db, owner)
@@ -580,12 +828,12 @@ def ai_suggest_answers(owner: Owner, run_id: UUID):
         grounded_updated = 0
         empty_fact_targets = [
             f for f in fields
-            if f.get("type") in {"text", "number", "email", "tel", "url", "textarea", "select", "radio"}
+            if f.get("type") in {"text", "number", "email", "tel", "url", "textarea", "select", "radio", "checkbox"}
             and f.get("source") != "handoff_required"
             and not (answers.get(f["id"]) or "").strip()
         ]
         if empty_fact_targets:
-            grounded_proposals = propose(empty_fact_targets, facts, prefs, details=details, job=dict(run))
+            grounded_proposals = propose(empty_fact_targets, facts, prefs, details=details, job=dict(run), saved_answers=saved_map)
             for orig, prop in zip(empty_fact_targets, grounded_proposals):
                 if prop.get("proposal"):
                     answers[orig["id"]] = prop["proposal"]

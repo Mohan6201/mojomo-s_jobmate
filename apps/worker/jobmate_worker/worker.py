@@ -18,7 +18,7 @@ from .sources import Board, InvalidFeed, fetch, grouping_key
 
 SCHEDULE = "jobmate:boards:due"
 REFRESH = 6 * 3600
-MIN_SPACING = 5
+MIN_SPACING = 2
 LOG = logging.getLogger("jobmate.ingestion")
 
 

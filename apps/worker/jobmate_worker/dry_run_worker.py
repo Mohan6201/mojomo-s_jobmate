@@ -23,7 +23,7 @@ from jobmate.matches import current_inputs
 from jobmate.profile_hydration import load_effective_details
 from jobmate.routing import REVISION
 from jobmate.scoring import ALGORITHM
-from .dry_run_forms import FormInspectionError, fetch_fields_with_trace, render_review
+from .dry_run_forms import FormInspectionError, capture_live_fill_preview, fetch_fields_with_trace, render_review
 
 LOG = logging.getLogger("jobmate.dry-run")
 
@@ -68,6 +68,36 @@ def _append_run_audit(run_id, lease_token, event: str, detail: str = ""):
         pass
 
 
+def _push_live_frame(run_id, lease_token, stage: str, message: str, frame_bytes: bytes | None, *, kind: str = "live_page"):
+    """Stream intermediate headless Chromium screenshots + action events into Postgres so the Live Theater updates in real time."""
+    if not run_id:
+        return
+    try:
+        with connect() as db:
+            if frame_bytes:
+                db.execute(
+                    """INSERT INTO dry_run_artifacts (run_id, kind, image) VALUES (%s, %s, %s)
+                       ON CONFLICT (run_id, kind) DO UPDATE SET image = excluded.image""",
+                    (run_id, kind, frame_bytes),
+                )
+            if lease_token:
+                db.execute(
+                    """UPDATE application_dry_runs
+                       SET updated_at = now(),
+                           audit = audit || jsonb_build_array(
+                               jsonb_strip_nulls(jsonb_build_object(
+                                   'event', %s::text,
+                                   'detail', NULLIF(%s::text, ''),
+                                   'at', now()
+                               ))
+                           )
+                       WHERE id = %s AND state = 'inspecting' AND lease_token = %s""",
+                    (stage[:60], message[:200], run_id, lease_token),
+                )
+    except psycopg.Error:
+        pass
+
+
 class State(TypedDict, total=False):
     run_id: object
     lease_token: object
@@ -78,6 +108,7 @@ class State(TypedDict, total=False):
     destination: str
     facts: list
     details: dict
+    saved_answers: dict
     matched_skills: list
     preferences: dict
     uploaded_resume: dict
@@ -88,6 +119,7 @@ class State(TypedDict, total=False):
     preflight: dict
     diagnostics: dict
     live_page: bytes | None
+    filled_live_page: bytes | None
 
 
 def tailor(state):
@@ -120,7 +152,11 @@ def inspect(state):
         {"run_id": str(state.get("run_id") or ""), "company": company, "title": title, "ats_type": state.get("ats_type")},
     )
     _append_run_audit(state.get("run_id"), state.get("lease_token"), "inspecting_form", f"Scanning {state.get('ats_type')} live page & fields")
-    fields, live_page, diag = fetch_fields_with_trace(state["ats_type"], state["destination"])
+
+    def _on_scan_frame(stage: str, msg: str, frame: bytes):
+        _push_live_frame(state.get("run_id"), state.get("lease_token"), stage, msg, frame, kind="live_page")
+
+    fields, live_page, diag = fetch_fields_with_trace(state["ats_type"], state["destination"], on_frame=_on_scan_frame)
     _append_run_audit(
         state.get("run_id"),
         state.get("lease_token"),
@@ -178,6 +214,7 @@ def inspect(state):
         ai_helper=_ai_helper,
         uploaded_resume=state.get("uploaded_resume"),
         job={"company": company, "title": title, "locations": state.get("locations") or []},
+        saved_answers=state.get("saved_answers"),
     )
     filled_count = sum(1 for f in proposed if f.get("proposal"))
     att_ready = any(f.get("type") == "file" and f.get("attachment_ready") for f in proposed)
@@ -193,7 +230,17 @@ def inspect(state):
         f"Pre-filled {filled_count}/{len(proposed)} fields"
         + (" · original résumé ready" if att_ready else ""),
     )
-    return {"fields": proposed, "live_page": live_page, "diagnostics": diag}
+
+    def _on_fill_frame(stage: str, msg: str, frame: bytes):
+        _push_live_frame(state.get("run_id"), state.get("lease_token"), stage, msg, frame, kind="filled_live_page")
+
+    filled_live_page = capture_live_fill_preview(
+        state["ats_type"],
+        state["destination"],
+        proposed,
+        on_frame=_on_fill_frame,
+    )
+    return {"fields": proposed, "live_page": live_page, "filled_live_page": filled_live_page, "diagnostics": diag}
 
 
 def preview(state):
@@ -207,6 +254,8 @@ def preview(state):
     images = render_review(state["fields"])
     if state.get("live_page"):
         images["live_page"] = state["live_page"]
+    if state.get("filled_live_page"):
+        images["filled_live_page"] = state["filled_live_page"]
     return {"images": images}
 
 
@@ -269,6 +318,11 @@ def inputs_for(run):
         if was_auto and not preflight["passed"]:
             raise ValueError(f"Preference validation hold: {preflight['summary']}")
         details = load_effective_details(db, run["owner_id"], current[1])
+        saved_rows = db.execute(
+            "SELECT question_key, answer FROM owner_saved_answers WHERE owner_id = %s",
+            (run["owner_id"],),
+        ).fetchall()
+        saved_answers = {r["question_key"]: r["answer"] for r in saved_rows}
         uploaded = db.execute(
             """SELECT id, filename, content_type, (file_bytes IS NOT NULL) AS has_file
                FROM resume_uploads
@@ -285,6 +339,7 @@ def inputs_for(run):
         "locations": list(scored.get("locations") or []),
         "facts": current[1],
         "details": dict(details),
+        "saved_answers": saved_answers,
         "preferences": current[2],
         "preflight": preflight,
         "uploaded_resume": dict(uploaded),

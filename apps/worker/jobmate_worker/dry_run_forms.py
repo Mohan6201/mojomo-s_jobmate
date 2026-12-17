@@ -218,7 +218,7 @@ def extract_fields(html):
     return candidates[0]
 
 
-def fetch_rendered_html_with_trace(target: str) -> tuple[bytes, bytes | None, dict]:
+def fetch_rendered_html_with_trace(target: str, on_frame=None) -> tuple[bytes, bytes | None, dict]:
     from playwright.sync_api import sync_playwright
 
     started = time.monotonic()
@@ -255,6 +255,11 @@ def fetch_rendered_html_with_trace(target: str) -> tuple[bytes, bytes | None, di
         page = context.new_page()
         resp = page.goto(target, wait_until="domcontentloaded", timeout=18000)
         http_status = resp.status if resp else None
+        if on_frame:
+            try:
+                on_frame("opening_page", f"Loaded {allowed_host} (HTTP {http_status or '?'})", page.screenshot(type="jpeg", quality=68))
+            except Exception:
+                pass
         try:
             page.wait_for_selector("input, textarea, select", timeout=8000)
             page.wait_for_load_state("networkidle", timeout=4000)
@@ -269,6 +274,8 @@ def fetch_rendered_html_with_trace(target: str) -> tuple[bytes, bytes | None, di
             shot = page.screenshot(full_page=False, timeout=5000)
             if len(shot) <= MAX_ARTIFACT_BYTES:
                 live_shot = shot
+            if on_frame:
+                on_frame("scanning_form", f"Discovered {inputs_found} interactive controls", page.screenshot(type="jpeg", quality=70))
         except Exception:
             live_shot = None
         context.close()
@@ -284,6 +291,164 @@ def fetch_rendered_html_with_trace(target: str) -> tuple[bytes, bytes | None, di
         "duration_ms": round((time.monotonic() - started) * 1000),
     }
     return content, live_shot, diag
+
+
+def capture_live_fill_preview(ats: str, destination: str, proposed_fields: list[dict], on_frame=None) -> bytes | None:
+    """Safely render the live ATS page in headless Chromium, visually pre-fill verified answers without submitting, and stream live JPEG frames."""
+    from playwright.sync_api import sync_playwright
+
+    target = inspection_target(ats, destination)
+    filled_png: bytes | None = None
+    fill_targets = [
+        {
+            "label": str(f.get("label") or ""),
+            "type": str(f.get("type") or "text"),
+            "value": str(f.get("proposal") or ""),
+            "attachment": str(f.get("attachment_filename") or ""),
+        }
+        for f in proposed_fields
+        if f.get("source") != "handoff_required"
+        and (f.get("proposal") or (f.get("type") == "file" and f.get("attachment_filename")))
+    ]
+    if not fill_targets:
+        return None
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(
+            java_script_enabled=True,
+            accept_downloads=False,
+            service_workers="block",
+            viewport={"width": 1280, "height": 840},
+        )
+        # Strict read-only guard: never allow form submission (POST/PUT/PATCH/DELETE) while previewing fills.
+        def strict_read_only(route):
+            req = route.request
+            if req.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                route.abort()
+            else:
+                route.continue_()
+
+        context.route("**/*", strict_read_only)
+        page = context.new_page()
+        try:
+            page.goto(target, wait_until="domcontentloaded", timeout=18000)
+            try:
+                page.wait_for_selector("input, textarea, select", timeout=7000)
+            except Exception:
+                page.wait_for_timeout(1000)
+
+            if on_frame:
+                try:
+                    on_frame("opening_form", f"Opened live employer application: {urlsplit(target).netloc}", page.screenshot(type="jpeg", quality=68))
+                except Exception:
+                    pass
+
+            filled_names: list[str] = []
+            for idx, item in enumerate(fill_targets):
+                lbl = item["label"]
+                val = item["value"]
+                ftype = item["type"]
+                applied = False
+                try:
+                    if ftype == "file" and item["attachment"]:
+                        applied = page.evaluate(
+                            """([attachmentName]) => {
+                                const fileInput = document.querySelector('input[type="file"]');
+                                if (!fileInput) return false;
+                                const box = fileInput.closest('div, fieldset, section') || fileInput.parentElement;
+                                if (box) {
+                                    box.style.outline = '2px solid #10b981';
+                                    box.style.outlineOffset = '4px';
+                                    let badge = box.querySelector('[data-jobmate-badge]');
+                                    if (!badge) {
+                                        badge = document.createElement('div');
+                                        badge.setAttribute('data-jobmate-badge', '1');
+                                        badge.style.cssText = 'margin-top:6px;font:600 12px/1.3 system-ui;color:#059669;background:#ecfdf5;border:1px solid #34d399;border-radius:6px;padding:4px 8px;display:inline-block;';
+                                        box.appendChild(badge);
+                                    }
+                                    badge.textContent = 'Jobmate Ready: ' + attachmentName;
+                                }
+                                fileInput.scrollIntoView({block: 'center'});
+                                return true;
+                            }""",
+                            [item["attachment"]],
+                        )
+                    elif val:
+                        applied = page.evaluate(
+                            """([labelText, valText, ftype]) => {
+                                const norm = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+                                const targetNorm = norm(labelText);
+                                const controls = Array.from(document.querySelectorAll('input, textarea, select'));
+                                let match = null;
+                                for (const el of controls) {
+                                    if (el.type === 'hidden' || el.type === 'password' || el.type === 'file') continue;
+                                    const hints = [
+                                        el.getAttribute('aria-label'),
+                                        el.getAttribute('placeholder'),
+                                        el.name,
+                                        el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]')?.innerText,
+                                        el.closest('label')?.innerText,
+                                        el.closest('div, fieldset')?.querySelector('label')?.innerText,
+                                    ].filter(Boolean).map(norm);
+                                    if (hints.some(h => h && (h === targetNorm || h.includes(targetNorm) || targetNorm.includes(h)))) {
+                                        match = el;
+                                        break;
+                                    }
+                                }
+                                if (!match) return false;
+                                match.scrollIntoView({block: 'center'});
+                                match.style.outline = '2px solid #10b981';
+                                match.style.backgroundColor = 'rgba(16, 185, 129, 0.08)';
+                                if (match.tagName === 'SELECT') {
+                                    const vNorm = norm(valText);
+                                    const opt = Array.from(match.options).find(o => norm(o.text) === vNorm || norm(o.value) === vNorm || norm(o.text).includes(vNorm));
+                                    if (opt) match.value = opt.value;
+                                } else {
+                                    match.value = valText;
+                                }
+                                match.dispatchEvent(new Event('input', {bubbles: true}));
+                                match.dispatchEvent(new Event('change', {bubbles: true}));
+                                return true;
+                            }""",
+                            [lbl, val, ftype],
+                        )
+                except Exception:
+                    applied = False
+                if applied:
+                    filled_names.append(lbl or ftype)
+                    if on_frame and (len(filled_names) % 2 == 1 or idx == len(fill_targets) - 1):
+                        try:
+                            summary_lbl = f"{lbl}: {item['attachment'] or val[:36]}"
+                            on_frame("filling_field", f"Auto-filled {summary_lbl}", page.screenshot(type="jpeg", quality=70))
+                        except Exception:
+                            pass
+
+            # Highlight submit gate safely without clicking it
+            page.evaluate(
+                """() => {
+                    const btn = document.querySelector('button[type="submit"], input[type="submit"]');
+                    if (btn) {
+                        btn.style.outline = '3px dashed #f59e0b';
+                        btn.style.outlineOffset = '4px';
+                        btn.scrollIntoView({block: 'center'});
+                    }
+                }"""
+            )
+            shot = page.screenshot(full_page=False, timeout=5000)
+            if len(shot) <= MAX_ARTIFACT_BYTES:
+                filled_png = shot
+            if on_frame:
+                try:
+                    on_frame("submit_gate_paused", f"Paused safely before Submit · {len(filled_names)} fields verified in live DOM", page.screenshot(type="jpeg", quality=72))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            context.close()
+            browser.close()
+    return filled_png
 
 
 def fetch_rendered_html(target: str) -> bytes:
@@ -344,23 +509,23 @@ def _fetch_greenhouse_api_fields(opener, target: str) -> list[dict] | None:
     return fields or None
 
 
-def capture_live_page_screenshot(target: str) -> tuple[bytes | None, dict]:
+def capture_live_page_screenshot(target: str, on_frame=None) -> tuple[bytes | None, dict]:
     """Capture an actual read-only Chromium viewport snapshot of the live ATS page."""
     try:
-        _, live_shot, diag = fetch_rendered_html_with_trace(target)
+        _, live_shot, diag = fetch_rendered_html_with_trace(target, on_frame=on_frame)
         return live_shot, diag
     except Exception as exc:
         return None, {"extractor": "playwright_chromium", "screenshot_error": str(exc)[:180]}
 
 
-def fetch_fields_with_trace(ats, destination) -> tuple[list[dict], bytes | None, dict]:
+def fetch_fields_with_trace(ats, destination, on_frame=None) -> tuple[list[dict], bytes | None, dict]:
     started = time.monotonic()
     target = inspection_target(ats, destination)
     opener = build_opener(ProxyHandler({}), NoRedirects())
     if ats == "greenhouse":
         gh_fields = _fetch_greenhouse_api_fields(opener, target)
         if gh_fields:
-            live_shot, snap_diag = capture_live_page_screenshot(target)
+            live_shot, snap_diag = capture_live_page_screenshot(target, on_frame=on_frame)
             diag = {
                 "extractor": "greenhouse_questions_api",
                 "http_status": 200,
@@ -389,7 +554,7 @@ def fetch_fields_with_trace(ats, destination) -> tuple[list[dict], bytes | None,
         raise FormInspectionError("Employer form HTML exceeds the dry-run limit.")
     try:
         fields = extract_fields(html)
-        live_shot, snap_diag = capture_live_page_screenshot(target)
+        live_shot, snap_diag = capture_live_page_screenshot(target, on_frame=on_frame)
         return fields, live_shot, {
             "extractor": "http_static_html",
             "http_status": 200,
@@ -399,7 +564,7 @@ def fetch_fields_with_trace(ats, destination) -> tuple[list[dict], bytes | None,
             **({"page_title": snap_diag.get("page_title")} if snap_diag.get("page_title") else {}),
         }
     except ValueError:
-        rendered, live_shot, diag = fetch_rendered_html_with_trace(target)
+        rendered, live_shot, diag = fetch_rendered_html_with_trace(target, on_frame=on_frame)
         if len(rendered) > MAX_PAGE_BYTES:
             raise FormInspectionError("Employer form HTML exceeds the dry-run limit.", live_shot, diag)
         try:

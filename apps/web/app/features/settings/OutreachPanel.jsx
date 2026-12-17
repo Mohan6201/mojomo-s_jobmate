@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Clock, Copy, Sparkles, UserPlus } from 'lucide-react';
+import { Clock, Copy, Mail, Sparkles, UserPlus } from 'lucide-react';
 import { ActionButton, GlassCard, Pill } from '../../components/ui';
 import { label, request, useAction, useLiveResource } from '../../lib/client';
 import { Badge, EmptyState, Feedback, PanelBar } from '../../components/workspace-ui';
@@ -35,7 +35,13 @@ export default function OutreachPanel({ defaultTone = 'formal' }) {
   const [liResult, setLiResult] = useState(null);
   const [sendTarget, setSendTarget] = useState({});
   const [status, setStatus] = useState('');
+  const [selectedTpl, setSelectedTpl] = useState('');
   const { busy, error, act } = useAction();
+  const prebuiltQuery = `/api/outreach/prebuilt-templates?company=${encodeURIComponent(company.trim() || liCompany.trim())}&role_title=${encodeURIComponent(roleTitle.trim() || liRole.trim())}&recipient_name=${encodeURIComponent(recipientName.trim() || liName.trim())}`;
+  const prebuilt = useLiveResource(prebuiltQuery, {
+    scopes: ['profile_revisions', 'preferences'],
+    fallbackInterval: 60000,
+  });
 
   function createDraft(event) {
     event.preventDefault();
@@ -223,6 +229,84 @@ export default function OutreachPanel({ defaultTone = 'formal' }) {
         </GlassCard>
       )}
 
+      <GlassCard className="mb-4 p-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Mail className="h-4 w-4 text-emerald-400" />
+            <strong className="text-sm text-[var(--jm-text)]">Prebuilt Recruiter Reply &amp; Email Playbooks</strong>
+          </div>
+          <Pill tone="emerald">Auto-personalized from Profile</Pill>
+        </div>
+        <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+          {(prebuilt.data?.templates || []).map((tpl) => {
+            const expanded = selectedTpl === tpl.id;
+            return (
+              <div
+                key={tpl.id}
+                className="flex flex-col justify-between rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-3 text-xs"
+              >
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <strong className="text-[var(--jm-text)]">{tpl.title}</strong>
+                    <Pill tone="neutral">{tpl.category}</Pill>
+                  </div>
+                  <p className="text-[11px] text-[var(--jm-muted)]">{tpl.description}</p>
+                  {expanded && (
+                    <div className="mt-2 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] p-2.5 text-[11px]">
+                      <div className="mb-1 font-semibold text-[var(--jm-text)]">{tpl.subject}</div>
+                      <pre className="whitespace-pre-wrap font-sans text-[var(--jm-muted)]">{tpl.body}</pre>
+                    </div>
+                  )}
+                </div>
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    type="button"
+                    onClick={() => setSelectedTpl(expanded ? '' : tpl.id)}
+                  >
+                    {expanded ? 'Hide preview' : 'Preview'}
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    variant="secondary"
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard?.writeText(`Subject: ${tpl.subject}\n\n${tpl.body}`);
+                      setStatus(`Copied "${tpl.title}" email template.`);
+                    }}
+                  >
+                    <Copy className="h-3 w-3" /> Copy
+                  </ActionButton>
+                  <ActionButton
+                    size="sm"
+                    type="button"
+                    loading={busy}
+                    onClick={() =>
+                      act(async () => {
+                        await request('/api/outreach', 'POST', {
+                          company: company.trim() || liCompany.trim() || 'Target Company',
+                          role_title: roleTitle.trim() || liRole.trim() || 'Target Role',
+                          recipient_name: recipientName.trim() || liName.trim(),
+                          recipient_channel: 'email',
+                          tone,
+                          subject: tpl.subject,
+                          body: tpl.body,
+                        });
+                        setStatus(`Saved "${tpl.title}" to your outreach drafts.`);
+                        await refresh();
+                      })
+                    }
+                  >
+                    Save Draft
+                  </ActionButton>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </GlassCard>
+
       <form onSubmit={createDraft}>
         <div className="form-pair">
           <label>
@@ -307,6 +391,20 @@ export default function OutreachPanel({ defaultTone = 'formal' }) {
               <div className="toolbar">
                 <button type="button" className="secondary" onClick={() => copyDraft(draft)}>
                   Copy draft
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    act(async () => {
+                      const res = await request(`/api/outreach/${draft.id}/polish`, 'POST');
+                      setStatus(`Elevated draft using ${res.model}.`);
+                      await refresh();
+                    })
+                  }
+                >
+                  Polish with AI
                 </button>
                 {draft.status !== 'sent' && draft.recipient_channel === 'email' && (
                   <>
