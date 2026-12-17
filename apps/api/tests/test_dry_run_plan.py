@@ -221,3 +221,43 @@ class DryRunPlanTests(unittest.TestCase):
         hold = validate_run_preferences(job={"company": "Grafana", "title": "SRE", "locations": ["Germany (Remote)"]}, scored=bad_loc, prefs=prefs)
         self.assertFalse(hold["passed"])
         self.assertIn("Germany (Remote)", hold["summary"])
+
+    def test_sponsorship_by_job_country_and_prior_employment_verification(self):
+        facts = [
+            {"kind": "name", "value": "Mohana Srinivasan"},
+            {"kind": "email", "value": "mohan@example.com"},
+        ]
+        prefs = {
+            "work_authorization": [
+                {"country": "IN", "status": "authorized"},
+                {"country": "US", "status": "requires_sponsorship"},
+            ]
+        }
+        details = {"work_history": [{"company": "TCS", "title": "Cloud Engineer"}]}
+        fields = [
+            {"label": "First Name", "type": "text", "required": True},
+            {"label": "Will you now or in the future require employment sponsorship?", "type": "select", "required": True, "options": ["Yes", "No"]},
+            {"label": "Have you ever worked at MongoDB before?", "type": "select", "required": True, "options": ["Yes", "No"]},
+            {"label": "Have you ever worked at TCS before?", "type": "select", "required": True, "options": ["Yes", "No"]},
+        ]
+        india_res = propose(
+            fields,
+            facts,
+            prefs,
+            details=details,
+            job={"company": "MongoDB (India)", "title": "Cloud Operations Engineer", "locations": ["Bengaluru"]},
+        )
+        self.assertEqual(india_res[1]["proposal"], "No")
+        self.assertEqual(india_res[2]["proposal"], "No")
+        self.assertEqual(india_res[3]["proposal"], "Yes")
+        ok, _ = is_autopilot_eligible(india_res, {item["id"]: item["proposal"] for item in india_res if item["proposal"]})
+        self.assertTrue(ok)
+
+        us_res = propose(
+            [fields[1]],
+            facts,
+            prefs,
+            details=details,
+            job={"company": "MongoDB", "title": "Cloud Engineer", "locations": ["New York, NY"]},
+        )
+        self.assertEqual(us_res[0]["proposal"], "Yes")

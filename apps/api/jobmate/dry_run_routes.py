@@ -543,7 +543,7 @@ def ai_suggest_answers(owner: Owner, run_id: UUID):
     """Use the user's configured LLM model (with factual fallback) to draft unmatched text screening answers."""
     with connect() as db:
         run = db.execute(
-            """SELECT r.id, r.state, r.fields, r.answers, r.review_version, j.company, j.title, j.description
+            """SELECT r.id, r.state, r.fields, r.answers, r.review_version, j.company, j.title, j.description, j.locations
                FROM application_dry_runs r
                JOIN jobs j ON j.id = r.job_id
                WHERE r.id = %s AND r.owner_id = %s FOR UPDATE OF r""",
@@ -576,16 +576,16 @@ def ai_suggest_answers(owner: Owner, run_id: UUID):
                     answers.pop(field["id"], None)
                     sanitized = True
 
-        # 1. Re-run grounded factual proposal on empty text/number/url/tel fields (City, Country, Experience, etc.)
+        # 1. Re-run grounded factual proposal on empty text/number/url/tel AND select/radio screening fields
         grounded_updated = 0
         empty_fact_targets = [
             f for f in fields
-            if f.get("type") in {"text", "number", "email", "tel", "url", "textarea"}
+            if f.get("type") in {"text", "number", "email", "tel", "url", "textarea", "select", "radio"}
             and f.get("source") != "handoff_required"
             and not (answers.get(f["id"]) or "").strip()
         ]
         if empty_fact_targets:
-            grounded_proposals = propose(empty_fact_targets, facts, prefs, details=details)
+            grounded_proposals = propose(empty_fact_targets, facts, prefs, details=details, job=dict(run))
             for orig, prop in zip(empty_fact_targets, grounded_proposals):
                 if prop.get("proposal"):
                     answers[orig["id"]] = prop["proposal"]

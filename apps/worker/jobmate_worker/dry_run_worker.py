@@ -73,6 +73,7 @@ class State(TypedDict, total=False):
     lease_token: object
     company: str
     title: str
+    locations: list[str]
     ats_type: str
     destination: str
     facts: list
@@ -176,6 +177,7 @@ def inspect(state):
         details=state.get("details"),
         ai_helper=_ai_helper,
         uploaded_resume=state.get("uploaded_resume"),
+        job={"company": company, "title": title, "locations": state.get("locations") or []},
     )
     filled_count = sum(1 for f in proposed if f.get("proposal"))
     att_ready = any(f.get("type") == "file" and f.get("attachment_ready") for f in proposed)
@@ -280,6 +282,7 @@ def inputs_for(run):
         "lease_token": run["lease_token"],
         "company": scored["company"],
         "title": scored["title"],
+        "locations": list(scored.get("locations") or []),
         "facts": current[1],
         "details": dict(details),
         "preferences": current[2],

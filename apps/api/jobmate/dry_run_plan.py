@@ -137,10 +137,94 @@ def experience_proposal(exact_text, field):
     return format(proposal, "f"), {"rule": "rounded_down_to_field_step", "exact_years": exact_text}
 
 
-def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, uploaded_resume=None):
+def _clean_org_token(name: str) -> str:
+    cleaned = re.sub(r"\([^)]*\)", " ", str(name or "").casefold())
+    cleaned = re.sub(r"\b(inc|llc|ltd|corp|corporation|pvt|private|limited|india|usa|us|technologies|technology|tech|solutions|systems)\b", " ", cleaned)
+    return " ".join(re.findall(r"[a-z0-9]+", cleaned))
+
+
+def _confirmed_employers(details: dict, facts: list) -> set[str]:
+    employers: set[str] = set()
+    for item in (details.get("work_history") or []):
+        if isinstance(item, dict) and item.get("company"):
+            tok = _clean_org_token(item["company"])
+            if tok:
+                employers.add(tok)
+    if details.get("current_company"):
+        tok = _clean_org_token(details["current_company"])
+        if tok:
+            employers.add(tok)
+    for fact in facts or []:
+        if fact.get("kind") == "experience" and fact.get("value"):
+            tok = _clean_org_token(fact["value"])
+            if tok:
+                employers.add(tok)
+    return employers
+
+
+def _infer_job_country(job: dict | None, details: dict, prefs: dict) -> str:
+    parts = []
+    if job:
+        parts.extend([str(job.get("company") or ""), str(job.get("title") or "")])
+        parts.extend(str(loc or "") for loc in (job.get("locations") or []))
+    text = " ".join(parts).casefold()
+    if any(w in text for w in ("india", "bengaluru", "bangalore", "chennai", "mumbai", "hyderabad", "pune", "delhi", "noida", "gurgaon", "gurugram", "kolkata")):
+        return "IN"
+    if any(w in text for w in ("united states", "u.s.", "usa", "new york", "san francisco", "austin", "seattle", "boston", "chicago")):
+        return "US"
+    if str(details.get("phone_country_code") or "").strip() == "+91":
+        return "IN"
+    loc_text = f"{details.get('location') or ''} {' '.join(prefs.get('locations') or [])}".casefold()
+    if any(w in loc_text for w in ("india", "chennai", "bengaluru", "bangalore")):
+        return "IN"
+    return ""
+
+
+def _normalized_authorizations(prefs: dict, target_country: str) -> list[dict]:
+    entries = [dict(a) for a in (prefs.get("work_authorization_details") or []) if isinstance(a, dict)]
+    seen = {(a.get("country") or "").upper() for a in entries}
+    for auth in (prefs.get("work_authorization") or []):
+        if not isinstance(auth, dict):
+            continue
+        code = (auth.get("country") or "").upper()
+        if not code or code in seen:
+            continue
+        status = auth.get("status")
+        if status == "authorized":
+            entries.append({"country": code, "authorized": "yes", "sponsorship_now": "no", "sponsorship_later": "no"})
+        elif status == "requires_sponsorship":
+            entries.append({"country": code, "authorized": "yes", "sponsorship_now": "yes", "sponsorship_later": "yes"})
+    if target_country:
+        entries.sort(key=lambda item: 0 if (item.get("country") or "").upper() == target_country else 1)
+    return entries
+
+
+def _prior_employer_proposal(lower: str, options: list[str], confirmed_employers: set[str], job: dict | None) -> str | None:
+    if not confirmed_employers:
+        return None
+    if not re.search(
+        r"\b(?:ever\s+worked|previously\s+worked|worked\s+(?:at|for)|former\s+(?:employee|worker)|current\s+or\s+former\s+employee)\b",
+        lower,
+    ):
+        return None
+    match = re.search(
+        r"(?:worked\s+(?:at|for)|employed\s+(?:by|at)|employee\s+(?:of|at))\s+([a-z0-9 &.,'-]{2,60}?)(?:\s+(?:before|previously|in the past|now|currently)|\?|$)",
+        lower,
+    )
+    target = _clean_org_token(match.group(1) if match else (job or {}).get("company") or "")
+    if not target:
+        return None
+    worked_there = any(target == emp or target in emp.split() or emp in target.split() for emp in confirmed_employers)
+    return match_option(options, "yes" if worked_there else "no")
+
+
+def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, uploaded_resume=None, job=None):
     prefs = preferences or {}
     det = details or {}
     resume_meta = uploaded_resume or {}
+    target_country = _infer_job_country(job, det, prefs)
+    auth_list = _normalized_authorizations(prefs, target_country)
+    confirmed_employers = _confirmed_employers(det, facts)
     answer_fields = {
         "how did you hear about this job": "discovery_answer",
         "how did you hear about this position": "discovery_answer",
@@ -282,24 +366,39 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
             source_kind = "experience_years"
             proposed, adjustment = experience_proposal(values.get("experience_years"), field)
         elif proposed is None and field["type"] in {"select", "radio"} and options:
-            auth_list = prefs.get("work_authorization_details") or []
             if any(w in lower for w in ("authorized to work", "legally authorized", "eligible to work")):
                 for auth in auth_list:
                     c_low = (auth.get("country") or "").casefold()
-                    if (c_low in {"in", "india"} and ("india" in lower or "country" not in lower)) or (c_low in {"us", "usa"} and ("united states" in lower or "u.s" in lower)):
-                        if auth.get("authorized") in {"yes", "no"}:
-                            proposed = match_option(options, auth["authorized"])
-                            source_kind = "saved_preference"
-                            break
-            elif "sponsor" in lower and "visa" in lower:
+                    country_matches = (
+                        (c_low in {"in", "india"} and ("india" in lower or ("united states" not in lower and "u.s" not in lower)))
+                        or (c_low in {"us", "usa"} and ("united states" in lower or "u.s" in lower or (target_country == "US" and "india" not in lower)))
+                        or (not target_country and "india" not in lower and "united states" not in lower)
+                    )
+                    if country_matches and auth.get("authorized") in {"yes", "no"}:
+                        proposed = match_option(options, auth["authorized"])
+                        source_kind = "saved_preference"
+                        break
+            elif "sponsor" in lower and any(w in lower for w in ("require", "need", "visa", "employment", "work", "immigration", "future")):
+                asks_future = "future" in lower or "later" in lower
                 for auth in auth_list:
-                    if auth.get("sponsorship_now") in {"yes", "no"}:
-                        proposed = match_option(options, auth["sponsorship_now"])
+                    now_val = auth.get("sponsorship_now")
+                    later_val = auth.get("sponsorship_later")
+                    if now_val == "yes" or (asks_future and later_val == "yes"):
+                        proposed = match_option(options, "yes")
+                        source_kind = "saved_preference"
+                        break
+                    if now_val == "no" and (not asks_future or later_val in {"no", "not_sure"}):
+                        proposed = match_option(options, "no")
                         source_kind = "saved_preference"
                         break
             elif "relocat" in lower and prefs.get("open_to_relocate") in {True, False}:
                 proposed = match_option(options, "yes" if prefs["open_to_relocate"] else "no")
                 source_kind = "saved_preference"
+            else:
+                prior_ans = _prior_employer_proposal(lower, options, confirmed_employers, job)
+                if prior_ans is not None:
+                    proposed = prior_ans
+                    source_kind = "profile_details"
 
         resolved_source = source_kind if proposed is not None else None
         entry = {
