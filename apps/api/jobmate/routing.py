@@ -108,4 +108,11 @@ def decide(job, preferences, contacts, usage, already_applied, now):
             url = allowed_destination(contact.get("destination"), PORTAL_HOSTS.get(channel, set()))
             if url:
                 return decision("PORTAL_APPLY", "Use the verified portal link for a manual handoff.", channel, url)
+    if direct_url is None and job["ats_type"] not in ATS_HOSTS:
+        return decision(
+            "SKIP",
+            f"External board ({job['ats_type']}) — review and apply manually from Matches (auto-fill supports Greenhouse, Lever & Ashby).",
+        )
+    if direct_url is not None and not available("employer_ats", "application"):
+        return decision("SKIP", "Employer ATS channel is disabled or daily ATS limit is reached.")
     return decision("SKIP", "No verified route is currently enabled and within its daily cap.")

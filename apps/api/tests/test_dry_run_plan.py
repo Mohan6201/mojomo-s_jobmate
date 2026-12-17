@@ -1,6 +1,14 @@
 import unittest
 
-from jobmate.dry_run_plan import inspection_target, propose, resume_draft, reviewed_answers
+from jobmate.dry_run_plan import (
+    compute_run_progress,
+    inspection_target,
+    is_autopilot_eligible,
+    propose,
+    resume_draft,
+    reviewed_answers,
+    validate_run_preferences,
+)
 
 
 class DryRunPlanTests(unittest.TestCase):
@@ -61,3 +69,155 @@ class DryRunPlanTests(unittest.TestCase):
             with self.subTest(updates=updates), self.assertRaises(ValueError):
                 reviewed_answers(fields, {}, updates, True)
         self.assertEqual(reviewed_answers(fields, {}, {}, False), {})
+
+    def test_splits_full_name_and_maps_links(self):
+        fields = [
+            {"label": "First Name *", "type": "text", "required": True},
+            {"label": "Last Name *", "type": "text", "required": True},
+            {"label": "LinkedIn Profile", "type": "text", "required": False},
+            {"label": "GitHub", "type": "url", "required": False},
+        ]
+        facts = [
+            {"kind": "name", "value": "Mohana Srinivasan"},
+            {"kind": "link", "value": "https://www.linkedin.com/in/mohana"},
+            {"kind": "link", "value": "https://github.com/mohana"},
+        ]
+        proposals = propose(fields, facts)
+        self.assertEqual([item["proposal"] for item in proposals], [
+            "Mohana", "Srinivasan", "https://www.linkedin.com/in/mohana", "https://github.com/mohana",
+        ])
+        self.assertEqual(proposals[0]["source"], "name")
+        self.assertEqual(proposals[2]["source"], "link")
+
+    def test_profile_details_location_headline_and_eeo_handoff(self):
+        fields = [
+            {"label": "Current Location *", "type": "text", "required": True},
+            {"label": "Location (City) *", "type": "text", "required": True},
+            {"label": "Current country of residence *", "type": "text", "required": True},
+            {"label": "Current Headline", "type": "text", "required": False},
+            {"label": "Total years of professional work experience *", "type": "text", "required": True},
+            {"label": "Veteran Status", "type": "select", "required": False},
+            {"label": "It is important to us to create an accessible and inclusive interview experience", "type": "textarea", "required": False},
+        ]
+        proposals = propose(
+            fields,
+            [],
+            preferences={"locations": ["Remote", "Chennai, India"]},
+            details={"headline": "Senior Cloud & DevOps Engineer", "experience_years": 4},
+        )
+        self.assertEqual(proposals[0]["proposal"], "Chennai, India")
+        self.assertEqual(proposals[0]["source"], "profile_details")
+        self.assertEqual(proposals[1]["proposal"], "Chennai")
+        self.assertEqual(proposals[2]["proposal"], "India")
+        self.assertEqual(proposals[3]["proposal"], "Senior Cloud & DevOps Engineer")
+        self.assertEqual(proposals[4]["proposal"], "4")
+        self.assertIsNone(proposals[5]["proposal"])
+        self.assertEqual(proposals[5]["source"], "handoff_required")
+        self.assertIsNone(proposals[6]["proposal"])
+        self.assertEqual(proposals[6]["source"], "handoff_required")
+
+    def test_autopilot_gate_approves_complete_verified_forms_and_holds_risks(self):
+        verified_fields = [
+            {"id": "1", "label": "Full Name", "type": "text", "required": True, "source": "name"},
+            {"id": "2", "label": "Email", "type": "email", "required": True, "source": "email"},
+        ]
+        ok, reason = is_autopilot_eligible(verified_fields, {"1": "Mohan", "2": "mohan@example.com"})
+        self.assertTrue(ok)
+        self.assertIn("2 field(s)", reason)
+
+        with_sensitive = verified_fields + [
+            {"id": "3", "label": "Veteran Status", "type": "select", "required": False, "source": "handoff_required"}
+        ]
+        ok_sens, _ = is_autopilot_eligible(with_sensitive, {"1": "Mohan", "2": "mohan@example.com"})
+        self.assertFalse(ok_sens)
+
+        with_ai_req = verified_fields + [
+            {"id": "4", "label": "Why Stripe?", "type": "textarea", "required": True, "source": "ai_copilot"}
+        ]
+        ok_ai, _ = is_autopilot_eligible(with_ai_req, {"1": "Mohan", "2": "mohan@example.com", "4": "Draft"})
+        self.assertFalse(ok_ai)
+
+        with_missing_file = verified_fields + [
+            {"id": "5", "label": "Resume PDF", "type": "file", "required": True, "source": None}
+        ]
+        ok_file, _ = is_autopilot_eligible(with_missing_file, {"1": "Mohan", "2": "mohan@example.com"})
+        self.assertFalse(ok_file)
+
+    def test_select_option_matching_and_uploaded_resume_attachment(self):
+        fields = [
+            {"label": "Resume / CV *", "type": "file", "required": True},
+            {"label": "Are you legally authorized to work in India?", "type": "select", "required": True, "options": ["-- Select --", "Yes, authorized", "No"]},
+            {"label": "Country", "type": "select", "required": True, "options": ["United States", "India", "United Kingdom"]},
+        ]
+        proposals = propose(
+            fields,
+            [{"kind": "name", "value": "Mohan"}],
+            preferences={"work_authorization_details": [{"country": "IN", "authorized": "yes", "sponsorship_now": "no", "sponsorship_later": "no"}], "nationality": "India"},
+            uploaded_resume={"filename": "Mohana_Srinivasan-Resume.pdf", "has_file": True},
+        )
+        self.assertEqual(proposals[0]["source"], "uploaded_resume")
+        self.assertEqual(proposals[0]["attachment_filename"], "Mohana_Srinivasan-Resume.pdf")
+        self.assertTrue(proposals[0]["attachment_ready"])
+        self.assertEqual(proposals[1]["proposal"], "Yes, authorized")
+        self.assertEqual(proposals[2]["proposal"], "India")
+        ok, _ = is_autopilot_eligible(proposals, {"2": "Yes, authorized", "3": "India"})
+        self.assertTrue(ok)
+
+    def test_compute_run_progress_tracks_stages_and_form_percentages(self):
+        q = compute_run_progress(state="queued", audit=[{"event": "queued"}])
+        self.assertEqual(q["progress_pct"], 15)
+        self.assertEqual(q["stages"][0]["status"], "active")
+
+        insp = compute_run_progress(
+            state="inspecting",
+            audit=[{"event": "queued"}, {"event": "tailoring"}, {"event": "form_filling"}],
+        )
+        self.assertEqual(insp["progress_pct"], 48)
+
+        fields = [
+            {"id": "1", "type": "text", "required": True, "source": "name"},
+            {"id": "2", "type": "email", "required": True, "source": "email"},
+            {"id": "3", "type": "textarea", "required": False, "source": None},
+            {"id": "4", "type": "file", "required": True, "source": "uploaded_resume", "attachment_ready": True},
+        ]
+        rev = compute_run_progress(state="needs_approval", fields=fields, answers={"1": "Mohan", "2": "m@x.com"})
+        self.assertEqual(rev["form_pct"], 67)
+        self.assertEqual(rev["required_ready"], 3)
+        self.assertEqual(rev["required_total"], 3)
+        self.assertEqual(rev["progress_pct"], 75)
+
+        app = compute_run_progress(state="approved", fields=fields, answers={"1": "Mohan", "2": "m@x.com"}, tracked_state="applied", receipt_ref="GH-123")
+        self.assertEqual(app["progress_pct"], 100)
+        self.assertTrue(app["is_submitted"])
+        self.assertTrue(all(st["status"] == "done" for st in app["stages"]))
+
+    def test_validate_run_preferences_enforces_role_location_score_and_cap(self):
+        prefs = {
+            "target_roles": ["DevOps Engineer"],
+            "min_match_score": 55,
+            "min_route_coverage": 60,
+            "channels": {"employer_ats": {"enabled": True, "daily_limit": 5}},
+        }
+        good_scored = {
+            "score": 65,
+            "coverage": 80,
+            "blockers": [],
+            "components": {
+                "title": {"evidence": {"matched_roles": ["DevOps Engineer"]}},
+                "location": {"value": 0.95, "evidence": {"geography_matched": True, "mode_matched": True, "priority": 2, "preferred_pair": {"location": "Chennai, India", "mode": "onsite"}}},
+            },
+        }
+        ok = validate_run_preferences(job={"company": "Tekion", "title": "Senior DevOps"}, scored=good_scored, prefs=prefs)
+        self.assertTrue(ok["passed"])
+
+        bad_loc = {
+            **good_scored,
+            "blockers": ["location_or_work_mode_conflict"],
+            "components": {
+                "title": {"evidence": {"matched_roles": ["DevOps Engineer"]}},
+                "location": {"value": 0.0, "evidence": {"geography_matched": False, "mode_matched": True, "locations": ["Germany (Remote)"], "workplace": "remote"}},
+            },
+        }
+        hold = validate_run_preferences(job={"company": "Grafana", "title": "SRE", "locations": ["Germany (Remote)"]}, scored=bad_loc, prefs=prefs)
+        self.assertFalse(hold["passed"])
+        self.assertIn("Germany (Remote)", hold["summary"])

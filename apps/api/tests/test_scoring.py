@@ -109,3 +109,77 @@ class ScoringTests(unittest.TestCase):
                                    job("AWS required", title=title))
                 evidence = result["components"]["title"]["evidence"]
                 self.assertEqual(evidence["matched_roles"], expected)
+
+    def test_chennai_hybrid_onsite_bengaluru_hybrid_and_remote_anywhere_rules(self):
+        prefs = {
+            "locations": ["Chennai, India", "Bengaluru, India", "Remote"],
+            "work_modes": ["hybrid", "onsite", "remote"],
+            "location_priorities": [
+                {"location": "Chennai, India", "mode": "hybrid"},
+                {"location": "Chennai, India", "mode": "onsite"},
+                {"location": "Bengaluru, India", "mode": "hybrid"},
+                {"location": "Remote", "mode": "remote"},
+            ],
+        }
+        profile = [fact("skill", "AWS"), fact("skill", "Terraform")]
+
+        ch_hyb = score_job(profile, prefs, job("AWS Terraform.", locations=("Chennai, India",), workplace="hybrid"))
+        ch_on = score_job(profile, prefs, job("AWS Terraform.", locations=("Chennai, India",), workplace="onsite"))
+        blr_hyb = score_job(profile, prefs, job("AWS Terraform.", locations=("Bengaluru, India",), workplace="hybrid"))
+        blr_on = score_job(profile, prefs, job("AWS Terraform.", locations=("Bengaluru, India",), workplace="onsite"))
+        rem_any = score_job(profile, prefs, job("AWS Terraform.", locations=("Remote - EMEA",), workplace="remote"))
+
+        self.assertEqual(ch_hyb["components"]["location"]["value"], 1.0)
+        self.assertEqual(ch_hyb["components"]["location"]["evidence"]["priority"], 1)
+        self.assertEqual(ch_on["components"]["location"]["value"], 0.95)
+        self.assertEqual(blr_hyb["components"]["location"]["value"], 0.9)
+        self.assertEqual(blr_hyb["blockers"], [])
+        self.assertEqual(blr_on["components"]["location"]["value"], 0.0)
+        self.assertIn("location_or_work_mode_conflict", blr_on["blockers"])
+        self.assertEqual(rem_any["components"]["location"]["value"], 0.85)
+        self.assertEqual(rem_any["blockers"], [])
+
+    def test_aws_service_aliases_and_date_range_experience_fallback(self):
+        profile = [
+            fact("skill", "AWS IAM"),
+            fact("skill", "Amazon RDS"),
+            fact("experience", "Infrastructure Engineer Apr 2022 – Aug 2025"),
+        ]
+        res = score_job(profile, {}, job("Need IAM and RDS. Minimum of 4 years of experience required."))
+        skills = res["components"]["skills"]["evidence"]["matched_approved"]
+        self.assertEqual(skills, ["AWS IAM", "Amazon RDS"])
+        exp = res["components"]["experience"]["evidence"]
+        self.assertGreaterEqual(exp["confirmed_years"], 3.0)
+        self.assertEqual(exp["posting_minimum_years"], 4.0)
+
+    def test_country_locked_remote_rejected_when_outside_preferred_countries(self):
+        prefs = {
+            "locations": ["Chennai, India", "Bengaluru, India", "Remote"],
+            "work_modes": ["hybrid", "onsite", "remote"],
+            "location_priorities": [
+                {"location": "Chennai, India", "mode": "hybrid"},
+                {"location": "Chennai, India", "mode": "onsite"},
+                {"location": "Bengaluru, India", "mode": "hybrid"},
+                {"location": "Remote", "mode": "remote"},
+            ],
+        }
+        profile = [fact("skill", "AWS"), fact("skill", "Prometheus")]
+        for locked in ("Germany (Remote)", "Sweden (Remote)", "Spain (Remote)", "Europe Only", "North America Only"):
+            res = score_job(profile, prefs, job("AWS Prometheus", locations=(locked,), workplace="remote"))
+            self.assertIn("location_or_work_mode_conflict", res["blockers"])
+        us_mix = score_job(
+            profile,
+            prefs,
+            job("AWS Prometheus", locations=("Austin", "Miami", "Raleigh", "United States"), workplace="remote"),
+        )
+        self.assertIn("location_or_work_mode_conflict", us_mix["blockers"])
+        hybrid_desc = score_job(
+            profile,
+            prefs,
+            job("We are hiring in Bengaluru for our hybrid working model with AWS and Prometheus.", locations=("Bengaluru",), workplace=None),
+        )
+        self.assertEqual(hybrid_desc["components"]["location"]["evidence"]["workplace"], "hybrid")
+        self.assertEqual(hybrid_desc["components"]["location"]["evidence"]["priority"], 3)
+        self.assertEqual(hybrid_desc["blockers"], [])
+        global_rem = score_job(profile, prefs, job("AWS Prometheus", locations=("Anywhere in the World",), workplace="remote"))
+        self.assertNotIn("location_or_work_mode_conflict", global_rem["blockers"])

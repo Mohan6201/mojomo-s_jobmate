@@ -88,3 +88,142 @@ class IngestionAdapterTests(unittest.TestCase):
     def test_grouping_normalizes_case_and_whitespace(self):
         self.assertEqual(grouping_key("ACME", "DevOps  Engineer"), grouping_key("acme", " devops engineer "))
         self.assertNotEqual(grouping_key("acme", "DevOps Engineer"), grouping_key("other", "DevOps Engineer"))
+
+    def test_workday_supports_search_token_and_detail_payload(self):
+        board = Board("workday", "trimble.wd1.myworkdayjobs.com|trimble|TrimbleCareers|Chennai", "Trimble")
+        row = {
+            "title": "Staff SRE",
+            "externalPath": "/job/Chennai/Staff-SRE_123",
+            "locationsText": "India - Chennai",
+            "_detail": {
+                "title": "Staff Site Reliability Engineer",
+                "jobDescription": "<p>Manage AWS, Kubernetes, and Terraform.</p>",
+                "remoteType": "Hybrid",
+                "location": "India - Chennai",
+                "startDate": "2026-12-03T08:00:00Z",
+            },
+        }
+        job, = normalize(board, {"jobPostings": [row]})
+        self.assertEqual(job.title, "Staff Site Reliability Engineer")
+        self.assertEqual(job.workplace, "hybrid")
+        self.assertEqual(job.locations, ("India - Chennai",))
+        self.assertIn("Kubernetes", job.description)
+
+    def test_workable_pinpoint_rippling_himalayas_jobicy_and_wwr_normalization(self):
+        wb, = normalize(
+            Board("workable", "acme", "Acme"),
+            {
+                "jobs": [
+                    {
+                        "shortcode": "ABC123",
+                        "title": "Cloud Engineer",
+                        "url": "https://apply.workable.com/j/ABC123",
+                        "application_url": "https://apply.workable.com/j/ABC123/apply",
+                        "telecommuting": True,
+                        "city": "Chennai",
+                        "country": "India",
+                        "published_on": "2026-12-03",
+                        "description": "<p>AWS Kubernetes</p>",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(wb.workplace, "remote")
+        self.assertIn("Chennai", wb.locations[0])
+
+        pp, = normalize(
+            Board("pinpoint", "acme", "Acme"),
+            {
+                "data": [
+                    {
+                        "id": "p1",
+                        "title": "DevOps Lead",
+                        "url": "https://acme.pinpointhq.com/en/postings/p1",
+                        "workplace_type": "hybrid",
+                        "location": {"name": "Chennai, India"},
+                        "description": "<p>Terraform</p>",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(pp.workplace, "hybrid")
+
+        rp, = normalize(
+            Board("rippling", "acme", "Acme"),
+            [
+                {
+                    "uuid": "r1",
+                    "name": "SRE",
+                    "url": "https://ats.rippling.com/acme/jobs/r1",
+                    "workLocation": {"label": "Bengaluru, India"},
+                }
+            ],
+        )
+        self.assertEqual(rp.locations, ("Bengaluru, India",))
+
+        hm, = normalize(
+            Board("himalayas", "devops", "Himalayas"),
+            {
+                "jobs": [
+                    {
+                        "guid": "https://himalayas.app/companies/foo/jobs/sre",
+                        "applicationLink": "https://boards.greenhouse.io/foo/jobs/9",
+                        "title": "Senior SRE",
+                        "companyName": "FooCloud",
+                        "locationRestrictions": ["India"],
+                        "pubDate": 1796374217,
+                        "description": "Prometheus and EKS",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(hm.company, "FooCloud")
+        self.assertEqual(hm.workplace, "remote")
+
+        jb, = normalize(
+            Board("jobicy", "india", "Jobicy"),
+            {
+                "jobs": [
+                    {
+                        "id": 42,
+                        "url": "https://jobicy.com/jobs/42-devops",
+                        "jobTitle": "DevOps Engineer",
+                        "companyName": "RemoteCo",
+                        "jobGeo": "India",
+                        "pubDate": "2026-12-04T05:35:13+00:00",
+                        "jobDescription": "AWS and Linux",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(jb.company, "RemoteCo")
+
+        wwr, = normalize(
+            Board("weworkremotely", "remote-devops-sysadmin-jobs", "WWR"),
+            {
+                "jobs": [
+                    {
+                        "id": "https://weworkremotely.com/remote-jobs/acme-sre",
+                        "url": "https://weworkremotely.com/remote-jobs/acme-sre",
+                        "title": "AcmeCorp: Platform SRE",
+                        "region": "Anywhere in the World",
+                        "pubDate": "Fri, 04 Dec 2026 06:04:10 +0000",
+                        "description": "<p>Kubernetes</p>",
+                    }
+                ]
+            },
+        )
+        self.assertEqual(wwr.company, "AcmeCorp")
+        self.assertEqual(wwr.title, "Platform SRE")
+
+    def test_greenhouse_embedded_gh_jid_canonicalizes_to_hosted_board(self):
+        row = {
+            "id": 8012760003,
+            "title": "Senior Engineer II - SRE",
+            "location": {"name": "Chennai"},
+            "absolute_url": "https://www.contentstack.com/company/careers/8012760003?gh_jid=8012760003",
+            "first_published": "2026-12-01T10:00:00Z",
+            "content": "<p>AWS SRE</p>",
+        }
+        job, = normalize(Board("greenhouse", "contentstack", "Contentstack"), {"jobs": [row, ], "meta": {"total": 1}})
+        self.assertEqual(job.apply_url, "https://job-boards.greenhouse.io/contentstack/jobs/8012760003")

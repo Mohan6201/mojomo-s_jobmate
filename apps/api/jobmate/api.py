@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
+import logging
 import re
 import os
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path, PurePosixPath
 from typing import Annotated
 from uuid import UUID
@@ -9,19 +11,36 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from psycopg import OperationalError
+from psycopg import AsyncConnection, OperationalError
 from psycopg.types.json import Jsonb
+from starlette.concurrency import run_in_threadpool
 
 from .auth import (COOKIE, clear_session_cookie, issue_session, public_origin,
                    require_owner, require_same_origin, session_digest, set_session_cookie)
+from .agents_routes import router as agents_router
 from .auth_routes import router as auth_router
+from .boards_routes import router as boards_router
+from .channels_routes import router as channels_router
+from .discovery_routes import router as discovery_router
+from .documents_routes import router as documents_router
 from .dry_run_routes import router as dry_run_router
+from .integrations_routes import router as integrations_router
+from .interview_coach_routes import router as interview_coach_router
+from .linkedin_routes import router as linkedin_router
+from .network_routes import router as network_router
+from .outreach_routes import router as outreach_router
+from .profile_routes import router as profile_router
+from .resume_routes import router as resume_router
+from .resume_studio_routes import router as resume_studio_router
+from .routing_routes import router as routing_router
+from .security_routes import router as security_router
 from .tracker_routes import router as tracker_router
 from .summary_routes import router as summary_router
 from .review_routes import router as review_router
+from .updates_routes import router as updates_router
 from .google_oidc import google_settings
 from .db import connect
-from .matches import current_inputs, rankings, rebuild
+from .matches import current_inputs, profile_facets, rankings, rebuild, rebuild_unscored
 from .roles import matching_targets
 from .scoring import location_component
 from .routes_store import rebuild_routes
@@ -29,24 +48,151 @@ from .identity import PASSWORD_VERSION, normalize_email, password_hash, password
 from .models import Credentials, Preferences, ProfileApproval
 from .resume import MAX_UPLOAD, ResumeError, extract_candidates, extract_text
 from .workspace import mount_workspace
-from .workspace_events import router as workspace_events_router
+from .workspace_events import router as workspace_events_router, ws_router as workspace_ws_router
+
+LOG = logging.getLogger("jobmate.api")
+
+
+def score_unscored_jobs():
+    from .agents.graph import run_job_agents
+    from .vault import list_secret_summaries
+
+    with connect() as db:
+        owner_ids = [r["id"] for r in db.execute("SELECT id FROM owner ORDER BY id").fetchall()]
+        for oid in owner_ids:
+            inputs = current_inputs(db, oid)
+            if inputs is None:
+                continue
+            total_scored = 0
+            while True:
+                batch = rebuild_unscored(db, oid, inputs, limit=500)
+                total_scored += batch
+                if batch < 500:
+                    break
+            if total_scored == 0:
+                continue
+            prefs = inputs[2]
+            digest_on = bool((prefs.get("notifications") or {}).get("job_digest", True))
+            if not digest_on:
+                continue
+            secrets_map = list_secret_summaries(db, oid)
+            has_tg = bool(((secrets_map.get("telegram") or {}).get("metadata") or {}).get("paired"))
+            has_wa = bool((secrets_map.get("whatsapp") or {}).get("configured"))
+            if not (has_tg or has_wa):
+                continue
+            floor = max(60, int(prefs.get("min_match_score") or 70))
+            fresh_hits = db.execute(
+                """SELECT DISTINCT ON (m.job_id) m.job_id
+                   FROM job_matches m
+                   JOIN jobs j ON j.id = m.job_id
+                   WHERE m.profile_revision_id = %s
+                     AND m.preferences_hash = %s
+                     AND m.score >= %s
+                     AND j.first_seen_at >= now() - interval '90 minutes'
+                     AND COALESCE(m.components #> '{title,evidence,matched_roles}', '[]'::jsonb) <> '[]'::jsonb
+                     AND NOT EXISTS (
+                         SELECT 1 FROM notification_deliveries n
+                         WHERE n.owner_id = %s AND n.job_id = m.job_id AND n.status = 'sent'
+                     )
+                   ORDER BY m.job_id, m.score DESC
+                   LIMIT 3""",
+                (inputs[0], inputs[3], floor, oid),
+            ).fetchall()
+            for hit in fresh_hits:
+                try:
+                    run_job_agents(db, oid, hit["job_id"], notify=True, workflow_name="auto_radar")
+                except Exception:
+                    LOG.warning("Auto-radar dispatch skipped for owner %s job %s", oid, hit["job_id"])
+
+
+def poll_gmail_alerts_if_configured():
+    from .channels.gmail import sync_gmail_job_alerts
+    from .vault import load_secret
+
+    with connect() as db:
+        owner_rows = db.execute("SELECT DISTINCT owner_id FROM owner_secrets WHERE provider = 'gmail' ORDER BY owner_id").fetchall()
+        ingested_any = False
+        for row in owner_rows:
+            oid = row["owner_id"]
+            secret, _ = load_secret(db, oid, "gmail")
+            if not secret or not secret.get("enabled", True):
+                continue
+            try:
+                res = sync_gmail_job_alerts(db, oid)
+                if res.get("jobs_ingested", 0) > 0:
+                    ingested_any = True
+            except Exception:
+                LOG.warning("Background Gmail alert sync failed for owner %s", oid)
+        if ingested_any:
+            db.execute("SELECT pg_notify('jobmate_ingest', 'gmail_alert')")
+
+
+async def watch_ingested_jobs():
+    import time
+    last_gmail_sync = 0.0
+    while True:
+        try:
+            await run_in_threadpool(score_unscored_jobs)
+            async with await AsyncConnection.connect(autocommit=True, connect_timeout=5) as listener:
+                await listener.execute("LISTEN jobmate_ingest")
+                while True:
+                    async with aclosing(listener.notifies(timeout=30, stop_after=1)) as notifications:
+                        notice = await anext(notifications, None)
+                    if notice is not None:
+                        await asyncio.sleep(2)
+                        await run_in_threadpool(score_unscored_jobs)
+                    now_mono = time.monotonic()
+                    if now_mono - last_gmail_sync >= 600:
+                        last_gmail_sync = now_mono
+                        try:
+                            await run_in_threadpool(poll_gmail_alerts_if_configured)
+                        except Exception:
+                            LOG.warning("Background Gmail alert sync failed")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.warning("Ingest watcher interrupted; retrying in 5s")
+            await asyncio.sleep(5)
 
 
 @asynccontextmanager
 async def lifespan(_app):
     google_settings(public_origin())
-    yield
+    watcher = asyncio.create_task(watch_ingested_jobs())
+    try:
+        yield
+    finally:
+        watcher.cancel()
+        with suppress(asyncio.CancelledError):
+            await watcher
 
 
 local_docs = os.getenv("JOBMATE_ORIGIN", "").startswith("http:")
 app = FastAPI(title="MOJOMO Jobmate API", version="0.1.0", lifespan=lifespan,
               openapi_url="/openapi.json" if local_docs else None)
+app.include_router(agents_router)
 app.include_router(auth_router)
+app.include_router(boards_router)
+app.include_router(channels_router)
+app.include_router(discovery_router)
+app.include_router(documents_router)
 app.include_router(dry_run_router)
+app.include_router(integrations_router)
+app.include_router(interview_coach_router)
+app.include_router(linkedin_router)
+app.include_router(network_router)
+app.include_router(outreach_router)
+app.include_router(profile_router)
+app.include_router(resume_router)
+app.include_router(resume_studio_router)
+app.include_router(routing_router)
+app.include_router(security_router)
 app.include_router(tracker_router)
 app.include_router(summary_router)
 app.include_router(review_router)
+app.include_router(updates_router)
 app.include_router(workspace_events_router)
+app.include_router(workspace_ws_router)
 mount_workspace(app, Path(__file__).resolve().parent.parent / "workspace")
 Owner = Annotated[int, Depends(require_owner)]
 MUTATION = [Depends(require_same_origin)]
@@ -61,7 +207,11 @@ class RequestBudget:
             await self.app(scope, receive, send)
             return
 
-        limit = (MAX_UPLOAD + 64 * 1024 if scope["path"] == "/api/resumes" else 1024 * 1024)
+        limit = (
+            MAX_UPLOAD + 64 * 1024
+            if scope["path"] in {"/api/resumes", "/api/network/import-csv"}
+            else 1024 * 1024
+        )
         total = 0
         messages = []
         while True:
@@ -98,6 +248,7 @@ async def prevent_api_caching(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
     if public_origin().startswith("https:"):
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if path == "/" or path.startswith(("/api/", "/auth/")):
@@ -141,9 +292,10 @@ def sign_in(credentials: Credentials, request: Request, response: Response):
             """SELECT id, email, password_hash, failed_attempts,
                       locked_until > now() AS locked,
                       last_failure_at > now() - interval '15 minutes' AS recent_failure
-               FROM owner WHERE id = 1 FOR UPDATE"""
+               FROM owner WHERE email = %s FOR UPDATE""",
+            (email,),
         ).fetchone()
-        if row is None or row["email"] != email or not row["password_hash"]:
+        if row is None or not row["password_hash"]:
             error = HTTPException(401, "Invalid credentials")
         elif row["locked"]:
             error = HTTPException(429, "Too many attempts. Try again in 15 minutes")
@@ -152,15 +304,15 @@ def sign_in(credentials: Credentials, request: Request, response: Response):
             db.execute(
                 """UPDATE owner SET failed_attempts = %s, last_failure_at = now(),
                    locked_until = CASE WHEN %s >= 8 THEN now() + interval '15 minutes' END
-                   WHERE id = 1""",
-                (attempts, attempts),
+                   WHERE id = %s""",
+                (attempts, attempts, row["id"]),
             )
             error = HTTPException(401, "Invalid credentials")
         else:
             if not row["password_hash"].startswith(PASSWORD_VERSION + ":"):
-                db.execute("UPDATE owner SET password_hash = %s WHERE id = 1",
-                           (password_hash(credentials.password),))
-            db.execute("UPDATE owner SET failed_attempts = 0, locked_until = NULL WHERE id = 1")
+                db.execute("UPDATE owner SET password_hash = %s WHERE id = %s",
+                           (password_hash(credentials.password), row["id"]))
+            db.execute("UPDATE owner SET failed_attempts = 0, locked_until = NULL WHERE id = %s", (row["id"],))
             token = issue_session(db, request, row["id"], "password")
     if error is not None:
         raise error
@@ -186,6 +338,17 @@ def sign_out_other_sessions(owner: Owner, request: Request):
         ).rowcount}
 
 
+def _resume_content_type(filename: str) -> str:
+    low = filename.lower()
+    if low.endswith(".pdf"):
+        return "application/pdf"
+    if low.endswith(".docx"):
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    if low.endswith(".txt"):
+        return "text/plain; charset=utf-8"
+    return "application/octet-stream"
+
+
 @app.post("/api/resumes", dependencies=MUTATION, status_code=201)
 def upload_resume(owner: Owner, file: Annotated[UploadFile, File()]):
     filename = PurePosixPath((file.filename or "").replace(chr(92), "/")).name
@@ -195,23 +358,114 @@ def upload_resume(owner: Owner, file: Annotated[UploadFile, File()]):
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "Résumé file exceeds 5 MiB")
     try:
-        candidates = extract_candidates(extract_text(filename, data))
+        text = extract_text(filename, data)
+        candidates = extract_candidates(text)
     except ResumeError as exc:
         raise HTTPException(422, str(exc)) from exc
+    ctype = _resume_content_type(filename)
     with connect() as db:
         row = db.execute(
-            """INSERT INTO resume_uploads (owner_id, filename, sha256, candidates)
-               VALUES (%s, %s, %s, %s) RETURNING id""",
-            (owner, filename, hashlib.sha256(data).hexdigest(), Jsonb(candidates)),
+            """INSERT INTO resume_uploads
+                   (owner_id, filename, sha256, candidates, extracted_text, char_count, file_bytes, content_type)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+            (owner, filename, hashlib.sha256(data).hexdigest(), Jsonb(candidates), text, len(text), data, ctype),
         ).fetchone()
-    return {"id": row["id"], "candidates": candidates}
+        # Keep any awaiting-review dry runs using uploaded mode in sync with the freshly stored PDF binary.
+        active_runs = db.execute(
+            """SELECT id, fields FROM application_dry_runs
+               WHERE owner_id = %s AND state = 'needs_approval' AND COALESCE(resume_mode, 'uploaded') = 'uploaded'""",
+            (owner,),
+        ).fetchall()
+        for dr in active_runs:
+            fields = list(dr.get("fields") or [])
+            changed = False
+            for f in fields:
+                if f.get("type") == "file" and any(w in (f.get("label") or "").casefold() for w in ("resume", "résumé", "cv")):
+                    f["source"] = "uploaded_resume"
+                    f["attachment_filename"] = filename
+                    f["attachment_ready"] = True
+                    changed = True
+            if changed:
+                db.execute(
+                    """UPDATE application_dry_runs
+                       SET fields = %s, updated_at = now(),
+                           audit = audit || jsonb_build_array(jsonb_build_object(
+                               'event', 'resume_attached', 'detail', %s::text, 'at', now()))
+                       WHERE id = %s""",
+                    (Jsonb(fields), f"Synced {filename}", dr["id"]),
+                )
+    return {
+        "id": row["id"],
+        "filename": filename,
+        "content_type": ctype,
+        "has_file": True,
+        "char_count": len(text),
+        "extracted_text": text,
+        "candidates": candidates,
+    }
+
+
+@app.get("/api/resumes/current")
+def get_current_resume(owner: Owner):
+    with connect() as db:
+        row = db.execute(
+            """SELECT id, filename, content_type, char_count, uploaded_at,
+                      (file_bytes IS NOT NULL) AS has_file,
+                      octet_length(file_bytes) AS file_size
+               FROM resume_uploads
+               WHERE owner_id = %s
+               ORDER BY uploaded_at DESC LIMIT 1""",
+            (owner,),
+        ).fetchone()
+    return row or {"id": None, "filename": None, "has_file": False}
+
+
+@app.get("/api/resumes/current/file")
+def download_current_resume_file(owner: Owner):
+    with connect() as db:
+        row = db.execute(
+            """SELECT filename, content_type, file_bytes FROM resume_uploads
+               WHERE owner_id = %s AND file_bytes IS NOT NULL
+               ORDER BY uploaded_at DESC LIMIT 1""",
+            (owner,),
+        ).fetchone()
+    if not row or not row.get("file_bytes"):
+        raise HTTPException(404, "No uploaded original résumé binary stored yet. Re-upload your résumé once.")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", row["filename"]).strip("_") or "Resume.pdf"
+    return Response(
+        content=bytes(row["file_bytes"]),
+        media_type=row.get("content_type") or "application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
+@app.get("/api/resumes/{resume_id}/file")
+def download_resume_file(resume_id: UUID, owner: Owner):
+    with connect() as db:
+        row = db.execute(
+            """SELECT filename, content_type, file_bytes FROM resume_uploads
+               WHERE id = %s AND owner_id = %s""",
+            (resume_id, owner),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Résumé upload not found")
+    if not row.get("file_bytes"):
+        raise HTTPException(404, "Original file bytes were not stored for this older upload. Re-upload your résumé.")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", row["filename"]).strip("_") or "Resume.pdf"
+    return Response(
+        content=bytes(row["file_bytes"]),
+        media_type=row.get("content_type") or "application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
 
 
 @app.get("/api/resumes/{resume_id}")
 def get_resume(resume_id: UUID, owner: Owner):
     with connect() as db:
         row = db.execute(
-            """SELECT id, filename, candidates, uploaded_at FROM resume_uploads
+            """SELECT id, filename, content_type, (file_bytes IS NOT NULL) AS has_file,
+                      candidates, char_count, extracted_text, uploaded_at
+               FROM resume_uploads
                WHERE id = %s AND owner_id = %s""",
             (resume_id, owner),
         ).fetchone()
@@ -278,14 +532,35 @@ def get_preferences(owner: Owner) -> Preferences:
 
 @app.put("/api/preferences", dependencies=MUTATION)
 def update_preferences(owner: Owner, settings: Preferences) -> Preferences:
+    dumped = settings.model_dump(mode="json")
+    expected = dumped.get("expected_salary")
+    if expected and expected.get("confirmed") and expected.get("currency") in {"INR", "USD", "EUR", "GBP", "CAD", "AUD", "SGD"}:
+        factor = 12 if expected["period"] == "month" else 2080 if expected["period"] == "hour" else 1
+        dumped["minimum_salary"] = {
+            "annual_amount": min(100_000_000, expected["amount"] * factor),
+            "currency": expected["currency"],
+        }
+    auth_details = dumped.get("work_authorization_details") or []
+    if auth_details:
+        mapped = []
+        for entry in auth_details:
+            if entry["sponsorship_now"] == "yes" or entry["sponsorship_later"] == "yes":
+                status = "requires_sponsorship"
+            elif entry["authorized"] == "yes" and entry["sponsorship_now"] == "no":
+                status = "authorized"
+            else:
+                status = "unknown"
+            mapped.append({"country": entry["country"], "status": status})
+        dumped["work_authorization"] = mapped
+    validated = Preferences.model_validate(dumped)
     with connect() as db:
         db.execute("SELECT id FROM owner WHERE id = %s FOR UPDATE", (owner,))
         db.execute(
             """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
                ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
-            (owner, Jsonb(settings.model_dump(mode="json"))),
+            (owner, Jsonb(validated.model_dump(mode="json"))),
         )
-    return settings
+    return validated
 
 
 @app.post("/api/preferences/location-preview", dependencies=MUTATION)
@@ -333,14 +608,42 @@ def refresh_routes(owner: Owner, after_id: int = Query(0, ge=0),
 
 
 @app.get("/api/matches")
-def list_matches(owner: Owner, limit: int = Query(50, ge=1, le=100),
-                 offset: int = Query(0, ge=0, le=10000), preferred: bool = False,
-                 role: str | None = Query(None, min_length=1, max_length=160),
-                 q: str = Query("", max_length=160)):
+def list_matches(
+    owner: Owner,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=10000),
+    preferred: bool = False,
+    role: str | None = Query(None, min_length=1, max_length=160),
+    skill: str | None = Query(None, min_length=1, max_length=160),
+    location_fit: str | None = Query(None, pattern=r"^(all|matched|no_blockers|resume_skills)$"),
+    strategy: str | None = Query(None, pattern=r"^(all|actionable|DIRECT_ATS|REFERRAL_FIRST|EMAIL_RECRUITER|PORTAL_APPLY|SKIP)$"),
+    min_score: int | None = Query(None, ge=0, le=100),
+    sort: str = Query("fit", pattern=r"^(fit|skills|recent)$"),
+    q: str = Query("", max_length=160),
+):
     with connect() as db:
         inputs = current_inputs(db, owner)
         if not inputs:
-            return {"matches": [], "target_roles": [], "has_more": False}
+            return {"matches": [], "target_roles": [], "has_more": False, "facets": None}
         roles = inputs[2]["target_roles"]
-        rows = rankings(db, inputs, limit + 1, offset, preferred=preferred and bool(roles), role=role, query=q.strip())
-        return {"matches": rows[:limit], "target_roles": roles, "has_more": len(rows) > limit}
+        rows = rankings(
+            db,
+            inputs,
+            limit + 1,
+            offset,
+            preferred=preferred and bool(roles),
+            role=role,
+            skill=skill,
+            location_fit=location_fit,
+            strategy=strategy,
+            min_score=min_score,
+            sort=sort,
+            query=q.strip(),
+        )
+        facets = profile_facets(db, inputs)
+        return {
+            "matches": rows[:limit],
+            "target_roles": roles,
+            "has_more": len(rows) > limit,
+            "facets": facets,
+        }

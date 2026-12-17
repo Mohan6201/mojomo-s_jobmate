@@ -16,13 +16,19 @@ class StrictModel(BaseModel):
 
 class Credentials(StrictModel):
     email: Annotated[str, Field(min_length=1, max_length=254)]
-    password: Annotated[str, Field(min_length=1, max_length=256, repr=False)]
+    password: str = Field(min_length=1, max_length=256, repr=False)
 
 
 class OwnerSetup(StrictModel):
     email: Annotated[str, Field(min_length=1, max_length=254)]
-    setup_token: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")] = Field(repr=False)
-    password: Annotated[str, Field(min_length=12, max_length=256, repr=False)]
+    setup_token: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$", repr=False)
+    password: str = Field(min_length=12, max_length=256, repr=False)
+
+
+class MemberRegister(StrictModel):
+    email: Annotated[str, Field(min_length=1, max_length=254)]
+    password: str = Field(min_length=12, max_length=256, repr=False)
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)] = ""
 
 
 class ManualFact(StrictModel):
@@ -50,9 +56,29 @@ class Salary(StrictModel):
     currency: Literal["INR", "USD", "EUR", "GBP", "CAD", "AUD", "SGD"]
 
 
+class SalaryInput(StrictModel):
+    amount: int = Field(gt=0, le=100_000_000)
+    currency: Literal["INR", "USD", "EUR", "GBP", "CAD", "AUD", "SGD", "AED"] = "INR"
+    period: Literal["year", "month", "hour"] = "year"
+    confirmed: bool = False
+
+
 class Authorization(StrictModel):
     country: Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
     status: Literal["authorized", "requires_sponsorship", "unknown"]
+
+
+class DetailedAuthorization(StrictModel):
+    country: Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
+    authorized: Literal["yes", "no", "not_sure"] = "not_sure"
+    sponsorship_now: Literal["yes", "no", "not_sure"] = "not_sure"
+    sponsorship_later: Literal["yes", "no", "not_sure"] = "not_sure"
+
+
+class NotificationPreferences(StrictModel):
+    job_digest: bool = True
+    review_reminders: bool = True
+    outreach_reminders: bool = True
 
 
 class ChannelPreferences(StrictModel):
@@ -76,11 +102,23 @@ class Preferences(StrictModel):
     target_roles: list[Short] = Field(default_factory=list, max_length=25)
     locations: list[Short] = Field(default_factory=list, max_length=25)
     work_modes: list[Literal["remote", "hybrid", "onsite"]] = Field(default_factory=list, max_length=3)
+    employment_types: list[Literal["full_time", "part_time", "internship"]] = Field(
+        default_factory=lambda: ["full_time"], max_length=3
+    )
+    target_stages: list[Short] = Field(default_factory=list, max_length=10)
+    timeline: Literal["", "immediate", "1_month", "3_months", "6_months"] = ""
+    open_to_relocate: bool | None = None
+    nationality: str = Field(default="", max_length=120)
+    current_salary: SalaryInput | None = None
+    expected_salary: SalaryInput | None = None
     minimum_salary: Salary | None = None
     notice_days: int | None = Field(default=None, ge=0, le=365)
     work_authorization: list[Authorization] = Field(default_factory=list, max_length=20)
+    work_authorization_details: list[DetailedAuthorization] = Field(default_factory=list, max_length=20)
     channels: dict[Channel, ChannelPreferences] = Field(default_factory=dict)
+    automation_mode: Literal["notify", "review", "autopilot"] = "review"
     approval_required: bool = True
     min_match_score: int = Field(default=75, ge=0, le=100)
     min_route_coverage: int = Field(default=60, ge=0, le=100)
     blocked_employers: list[Short] = Field(default_factory=list, max_length=100)
+    notifications: NotificationPreferences = Field(default_factory=NotificationPreferences)

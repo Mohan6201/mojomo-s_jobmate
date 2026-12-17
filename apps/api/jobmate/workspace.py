@@ -41,7 +41,7 @@ def mount_workspace(app, directory):
     scripts.close()
     policy = (
         "default-src 'none'; script-src 'self' " + " ".join(sorted(scripts.hashes)) + "; "
-        "style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+        "style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; "
         "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
     )
 
@@ -59,3 +59,5 @@ def mount_workspace(app, directory):
         })
 
     app.mount("/workspace/_next", StaticFiles(directory=directory / "_next"), name="workspace-assets")
+    if (directory / "images").is_dir():
+        app.mount("/workspace/images", StaticFiles(directory=directory / "images"), name="workspace-images")

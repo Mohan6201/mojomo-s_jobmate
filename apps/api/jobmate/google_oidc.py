@@ -22,15 +22,27 @@ class GoogleSettings:
     redirect_uri: str
 
 
-def google_settings(origin: str):
+def google_settings(origin: str, db=None):
     client_id = os.getenv("JOBMATE_GOOGLE_CLIENT_ID", "").strip()
     secret = os.getenv("JOBMATE_GOOGLE_CLIENT_SECRET", "").strip()
     email = os.getenv("JOBMATE_GOOGLE_OWNER_EMAIL", "").strip()
-    if not any((client_id, secret, email)):
+    if bool(client_id) != bool(secret):
+        raise RuntimeError("Set both JOBMATE_GOOGLE_CLIENT_ID and JOBMATE_GOOGLE_CLIENT_SECRET or leave both blank")
+    if not client_id and db is not None:
+        from .vault import load_secret
+
+        saved, _ = load_secret(db, 1, "google_oauth_app")
+        if saved and saved.get("client_id") and saved.get("client_secret"):
+            client_id = str(saved["client_id"]).strip()
+            secret = str(saved["client_secret"]).strip()
+    if not email and db is not None:
+        owner_row = db.execute("SELECT email FROM owner WHERE id = 1").fetchone()
+        if owner_row and owner_row.get("email"):
+            email = str(owner_row["email"]).strip()
+    if not all((client_id, secret)):
         return None
-    if not all((client_id, secret, email)):
-        raise RuntimeError("Set all three JOBMATE_GOOGLE settings or leave them all blank")
-    return GoogleSettings(client_id, secret, normalize_email(email), origin + CALLBACK_PATH)
+    norm_email = normalize_email(email) if email else ""
+    return GoogleSettings(client_id, secret, norm_email, origin + CALLBACK_PATH)
 
 
 def authorization_url(settings, state, nonce, verifier):
@@ -43,7 +55,7 @@ def authorization_url(settings, state, nonce, verifier):
     })
 
 
-def validated_identity(claims, settings, nonce):
+def _verified_claims_identity(claims, settings, nonce):
     actual_nonce = claims.get("nonce")
     if not isinstance(actual_nonce, str) or not hmac.compare_digest(actual_nonce.encode(), nonce.encode()):
         raise ValueError("Invalid ID-token nonce")
@@ -52,17 +64,47 @@ def validated_identity(claims, settings, nonce):
     authoritative = email.endswith("@gmail.com") or (
         isinstance(hosted_domain, str) and email.rsplit("@", 1)[-1] == hosted_domain.lower()
     )
-    if claims.get("email_verified") is not True or email != settings.owner_email or not authoritative:
-        raise ValueError("This Google account is not authorized")
+    if claims.get("email_verified") is not True or not authoritative:
+        raise ValueError("This Google account is not verified")
     if claims.get("azp", settings.client_id) != settings.client_id:
         raise ValueError("Invalid authorized party")
     subject = claims.get("sub")
     if not isinstance(subject, str) or not 1 <= len(subject) <= 255:
         raise ValueError("Invalid Google account ID")
+    return email, subject, hosted_domain
+
+
+def validated_identity(claims, settings, nonce):
+    email, subject, _ = _verified_claims_identity(claims, settings, nonce)
+    if settings.owner_email and email != settings.owner_email:
+        raise ValueError("This Google account is not authorized")
     return email, subject
 
 
-def exchange_identity(settings, code, flow):
+def evaluate_google_access(claims, settings, nonce, policy=None):
+    email, subject, hosted_domain = _verified_claims_identity(claims, settings, nonce)
+    pol = policy or {"mode": "owner_only"}
+    mode = pol.get("mode") or "owner_only"
+    allowed_emails = {str(e).strip().lower() for e in (pol.get("allowed_emails") or []) if str(e).strip()}
+    if settings.owner_email and email == settings.owner_email:
+        return email, subject
+    if mode == "owner_only":
+        raise ValueError("This workspace is locked to the primary owner")
+    if mode == "invite_only":
+        if email not in allowed_emails:
+            raise ValueError("Your Google email is not on this organization's invite list")
+        return email, subject
+    if mode == "domain_only":
+        domain = (pol.get("allowed_domain") or "").strip().lower().lstrip("@")
+        email_domain = email.rsplit("@", 1)[-1]
+        hd_domain = hosted_domain.lower() if isinstance(hosted_domain, str) else ""
+        if email in allowed_emails or (domain and (email_domain == domain or hd_domain == domain)):
+            return email, subject
+        raise ValueError(f"Sign in with a @{domain or 'company'} Google account")
+    return email, subject
+
+
+def exchange_identity(settings, code, flow, *, policy=None):
     import requests
     from google.auth import exceptions
     from google.auth.transport.requests import Request
@@ -85,6 +127,8 @@ def exchange_identity(settings, code, flow):
             transport = Request(session=session)
             claims = id_token.verify_oauth2_token(token, lambda *args, **kwargs:
                 transport(*args, **{**kwargs, "timeout": 8}), settings.client_id)
+        if policy is not None:
+            return evaluate_google_access(claims, settings, flow["nonce"], policy=policy)
         return validated_identity(claims, settings, flow["nonce"])
     except (requests.RequestException, exceptions.GoogleAuthError, AttributeError) as exc:
         raise ValueError("Google sign-in could not be verified") from exc

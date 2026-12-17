@@ -8,11 +8,23 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .auth import require_owner, require_same_origin
 from .db import connect
-from .dry_run_plan import MAX_FIELDS, inspection_target, reviewed_answers
+from .dry_run_plan import (
+    MAX_FIELDS,
+    SENSITIVE_LABELS,
+    compute_run_progress,
+    inspection_target,
+    propose,
+    reviewed_answers,
+    validate_run_preferences,
+)
+from .llm import complete_json, resolve_llm_config
 from .matches import current_inputs
 from .models import StrictModel
+from .profile_routes import load_effective_details
+from .resume_pdf import build_tailored_pdf
 from .routing import REVISION
 from .scoring import ALGORITHM
+from .security_routes import record_audit
 
 router = APIRouter(prefix="/api/dry-runs", tags=["Application dry runs"])
 Owner = Annotated[int, Depends(require_owner)]
@@ -29,6 +41,11 @@ class Review(BaseModel):
 
 class PreviewControl(StrictModel):
     paused: bool = Field(strict=True)
+
+
+class ResumeChoiceIn(StrictModel):
+    resume_mode: Literal["uploaded", "studio_pdf", "tailored_pdf"]
+    resume_document_id: UUID | None = None
 
 
 @router.get("/control", response_model=PreviewControl)
@@ -109,10 +126,32 @@ def enqueue(owner: Owner, job_id: int = Query(ge=1)):
 def list_runs(owner: Owner, limit: int = Query(50, ge=1, le=100)):
     with connect() as db:
         rows = db.execute(
-            """SELECT run.id, run.job_id, job.title, job.company, run.state, run.reason, run.updated_at
-               FROM application_dry_runs AS run JOIN jobs AS job ON run.job_id = job.id
-               WHERE run.owner_id = %s ORDER BY run.created_at DESC LIMIT %s""", (owner, limit),
+            """SELECT run.id, run.job_id, job.title, job.company, run.ats_type, run.state, run.reason,
+                      run.resume_mode, run.fields, run.answers, run.audit, run.preflight, run.diagnostics, run.updated_at,
+                      tracked.state AS tracked_state, tracked.receipt_ref
+               FROM application_dry_runs AS run
+               JOIN jobs AS job ON run.job_id = job.id
+               LEFT JOIN LATERAL (
+                   SELECT t.state, t.receipt_ref
+                   FROM tracked_applications t
+                   WHERE t.owner_id = %s AND t.company_title_hash = job.company_title_hash
+                   ORDER BY t.updated_at DESC LIMIT 1
+               ) tracked ON true
+               WHERE run.owner_id = %s ORDER BY run.created_at DESC LIMIT %s""",
+            (owner, owner, limit),
         ).fetchall()
+    for r in rows:
+        prog = compute_run_progress(
+            state=r["state"],
+            audit=r.get("audit"),
+            fields=r.get("fields"),
+            answers=r.get("answers"),
+            tracked_state=r.get("tracked_state"),
+            receipt_ref=r.get("receipt_ref"),
+        )
+        r.update(prog)
+        r.pop("fields", None)
+        r.pop("answers", None)
     return {"runs": rows}
 
 
@@ -120,20 +159,157 @@ def list_runs(owner: Owner, limit: int = Query(50, ge=1, le=100)):
 def read_run(owner: Owner, run_id: UUID):
     with connect() as db:
         run = db.execute(
-            """SELECT id, job_id, destination, state, draft, fields, answers, reason, review_version,
-                      audit, created_at, updated_at
-               FROM application_dry_runs WHERE id = %s AND owner_id = %s""", (run_id, owner),
+            """SELECT r.id, r.job_id, j.company, j.title, j.locations, j.workplace,
+                      r.ats_type, r.destination, r.state,
+                      r.draft, r.fields, r.answers, r.reason, r.review_version,
+                      r.resume_mode, r.resume_document_id, r.audit, r.preflight, r.diagnostics,
+                      r.created_at, r.updated_at,
+                      tracked.state AS tracked_state, tracked.receipt_ref
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               LEFT JOIN LATERAL (
+                   SELECT t.state, t.receipt_ref
+                   FROM tracked_applications t
+                   WHERE t.owner_id = %s AND t.company_title_hash = j.company_title_hash
+                   ORDER BY t.updated_at DESC LIMIT 1
+               ) tracked ON true
+               WHERE r.id = %s AND r.owner_id = %s""",
+            (owner, run_id, owner),
         ).fetchone()
         if not run:
             raise HTTPException(404, "Dry run not found")
         run["artifacts"] = [row["kind"] for row in db.execute(
             "SELECT kind FROM dry_run_artifacts WHERE run_id = %s ORDER BY kind", (run_id,)
         ).fetchall()]
+        run["uploaded_resume"] = db.execute(
+            """SELECT id, filename, content_type, (file_bytes IS NOT NULL) AS has_file
+               FROM resume_uploads WHERE owner_id = %s ORDER BY uploaded_at DESC LIMIT 1""",
+            (owner,),
+        ).fetchone()
+        if (run.get("resume_mode") or "uploaded") == "uploaded" and (run["uploaded_resume"] or {}).get("has_file"):
+            att_name = run["uploaded_resume"]["filename"]
+            for field in (run.get("fields") or []):
+                if (
+                    field.get("type") == "file"
+                    and any(w in (field.get("label") or "").casefold() for w in ("resume", "résumé", "cv"))
+                    and not field.get("attachment_ready")
+                ):
+                    field["source"] = "uploaded_resume"
+                    field["attachment_filename"] = att_name
+                    field["attachment_ready"] = True
+        run["saved_resumes"] = db.execute(
+            """SELECT id, title, target_role FROM saved_documents
+               WHERE owner_id = %s AND kind = 'resume' ORDER BY is_default DESC, updated_at DESC LIMIT 15""",
+            (owner,),
+        ).fetchall()
+        run["progress"] = compute_run_progress(
+            state=run["state"],
+            audit=run.get("audit"),
+            fields=run.get("fields"),
+            answers=run.get("answers"),
+            tracked_state=run.get("tracked_state"),
+            receipt_ref=run.get("receipt_ref"),
+        )
+        if not run.get("preflight"):
+            inputs = current_inputs(db, owner)
+            if inputs is not None:
+                m_row = db.execute(
+                    """SELECT score, coverage, blockers, components
+                       FROM job_matches
+                       WHERE profile_revision_id = %s AND job_id = %s
+                         AND preferences_hash = %s AND algorithm = %s""",
+                    (inputs[0], run["job_id"], inputs[3], ALGORITHM),
+                ).fetchone()
+                if m_row:
+                    run["preflight"] = validate_run_preferences(
+                        job=dict(run),
+                        scored=dict(m_row),
+                        prefs=inputs[2],
+                        enforce_cap=False,
+                    )
         return run
 
 
+@router.put("/{run_id}/resume-choice", dependencies=MUTATION)
+def set_run_resume_choice(owner: Owner, run_id: UUID, choice: ResumeChoiceIn):
+    with connect() as db:
+        row = db.execute(
+            """UPDATE application_dry_runs
+               SET resume_mode = %s, resume_document_id = %s, updated_at = now()
+               WHERE id = %s AND owner_id = %s
+               RETURNING id, resume_mode, resume_document_id""",
+            (choice.resume_mode, choice.resume_document_id, run_id, owner),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Dry run not found")
+        return row
+
+
+@router.get("/{run_id}/resume")
+def download_run_resume(owner: Owner, run_id: UUID):
+    """Serve the exact résumé PDF (uploaded original or RenderCV tailored) to attach for this run."""
+    with connect() as db:
+        run = db.execute(
+            """SELECT r.id, r.job_id, r.resume_mode, r.resume_document_id, j.company, j.title, j.locations, j.apply_url
+               FROM application_dry_runs r JOIN jobs j ON j.id = r.job_id
+               WHERE r.id = %s AND r.owner_id = %s""",
+            (run_id, owner),
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Dry run not found")
+
+        mode = run.get("resume_mode") or "uploaded"
+        if mode == "uploaded":
+            uploaded = db.execute(
+                """SELECT filename, content_type, file_bytes FROM resume_uploads
+                   WHERE owner_id = %s AND file_bytes IS NOT NULL
+                   ORDER BY uploaded_at DESC LIMIT 1""",
+                (owner,),
+            ).fetchone()
+            if uploaded and uploaded.get("file_bytes"):
+                safe_name = uploaded["filename"].replace('"', "")
+                return Response(
+                    content=bytes(uploaded["file_bytes"]),
+                    media_type=uploaded.get("content_type") or "application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+                )
+
+        owner_row = db.execute("SELECT email FROM owner WHERE id = %s", (owner,)).fetchone()
+        inputs = current_inputs(db, owner)
+        facts = inputs[1] if inputs else []
+        details = load_effective_details(db, owner, facts)
+        draft_override = None
+        template_id = "classic_jake"
+        if mode == "studio_pdf" and run.get("resume_document_id"):
+            doc = db.execute(
+                "SELECT content FROM saved_documents WHERE id = %s AND owner_id = %s",
+                (run["resume_document_id"], owner),
+            ).fetchone()
+            if doc:
+                import json
+                try:
+                    parsed = json.loads(doc["content"])
+                    draft_override = parsed.get("draft")
+                    template_id = parsed.get("template_id") or template_id
+                except Exception:
+                    pass
+    filename, pdf_bytes = build_tailored_pdf(
+        owner_email=(owner_row or {}).get("email", ""),
+        profile_details=dict(details),
+        facts=facts,
+        job=dict(run),
+        template_id=template_id,
+        draft_override=draft_override,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/{run_id}/artifacts/{kind}")
-def read_artifact(owner: Owner, run_id: UUID, kind: Literal["fields", "preview"]):
+def read_artifact(owner: Owner, run_id: UUID, kind: Literal["fields", "preview", "live_page"]):
     with connect() as db:
         artifact = db.execute(
             """SELECT artifact.image FROM dry_run_artifacts AS artifact
@@ -153,7 +329,8 @@ def prepare_fill(owner: Owner, run_id: UUID):
         inputs = current_inputs(db, owner)
         run = db.execute(
             """SELECT run.destination, run.state, run.profile_revision_id, run.preferences_hash,
-                      run.job_signature, run.fields, run.answers, job.signature AS live_signature
+                      run.job_signature, run.fields, run.answers, run.resume_mode,
+                      job.signature AS live_signature, job.company, job.title
                FROM application_dry_runs AS run
                LEFT JOIN matchable_jobs AS job ON job.id = run.job_id
                WHERE run.id = %s AND run.owner_id = %s""",
@@ -164,16 +341,36 @@ def prepare_fill(owner: Owner, run_id: UUID):
         if (run["state"] != "approved" or inputs is None or inputs[0] != run["profile_revision_id"]
                 or inputs[3] != run["preferences_hash"] or run["job_signature"] != run["live_signature"]):
             raise HTTPException(409, "Approve a current preview before preparing autofill.")
+        uploaded = db.execute(
+            """SELECT filename, content_type, (file_bytes IS NOT NULL) AS has_file
+               FROM resume_uploads WHERE owner_id = %s ORDER BY uploaded_at DESC LIMIT 1""",
+            (owner,),
+        ).fetchone()
         answers = [
             {"label": field["label"], "type": field["type"], "value": run["answers"][field["id"]]}
             for field in run["fields"]
-            if (field["type"] in {"text", "email", "tel", "url", "textarea"}
+            if (field["type"] in {"text", "email", "tel", "url", "number", "textarea", "select", "radio", "checkbox"}
                 and field["label"] != "Unlabeled field" and run["answers"].get(field["id"]))
         ]
         if not answers:
-            raise HTTPException(409, "There are no approved text answers that can be filled.")
-        return {"kind": "jobmate-reviews-v1", "destination": run["destination"], "answers": answers,
-                "created_at": time.time_ns() // 1_000_000}
+            raise HTTPException(409, "There are no approved answers that can be filled.")
+        mode = run.get("resume_mode") or "uploaded"
+        use_uploaded = mode == "uploaded" and uploaded and uploaded.get("has_file")
+        att_filename = uploaded["filename"] if use_uploaded else f"{(run.get('company') or 'Resume').replace(' ', '_')}_Resume.pdf"
+        att_ctype = (uploaded.get("content_type") if use_uploaded else "application/pdf") or "application/pdf"
+        return {
+            "kind": "jobmate-reviews-v1",
+            "run_id": str(run_id),
+            "destination": run["destination"],
+            "answers": answers,
+            "resume_attachment": {
+                "filename": att_filename,
+                "content_type": att_ctype,
+                "mode": mode if use_uploaded else "tailored_pdf",
+                "resume_url": f"/api/dry-runs/{run_id}/resume",
+            },
+            "created_at": time.time_ns() // 1_000_000,
+        }
 
 
 @router.post("/{run_id}/review", dependencies=MUTATION)
@@ -207,3 +404,266 @@ def review_run(owner: Owner, run_id: UUID, review: Review):
                WHERE id = %s RETURNING id, state, review_version""",
             (state, Jsonb(answers), state, run_id),
         ).fetchone()
+
+
+@router.post("/{run_id}/retry", dependencies=MUTATION)
+def retry_run(owner: Owner, run_id: UUID):
+    with connect() as db:
+        db.execute("SELECT id FROM owner WHERE id = %s FOR UPDATE", (owner,))
+        control = db.execute("SELECT previews_paused FROM owner WHERE id = %s", (owner,)).fetchone()
+        if control and control["previews_paused"]:
+            raise HTTPException(409, "Application previews are paused. Resume them from the workspace.")
+        run = db.execute(
+            "SELECT id, job_id, state FROM application_dry_runs WHERE id = %s AND owner_id = %s FOR UPDATE",
+            (run_id, owner),
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Dry run not found")
+        if run["state"] not in {"needs_approval", "failed", "rejected"}:
+            raise HTTPException(409, "Only completed or awaiting-review dry runs can be re-inspected")
+        inputs = current_inputs(db, owner)
+        if inputs is None:
+            raise HTTPException(409, "Approve a profile before re-inspecting a dry run")
+        if run["state"] in {"failed", "rejected"} and db.execute(
+            """SELECT 1 FROM application_dry_runs
+               WHERE owner_id = %s AND job_id = %s AND id <> %s
+                 AND state IN ('queued', 'inspecting', 'needs_approval')""",
+            (owner, run["job_id"], run_id),
+        ).fetchone():
+            raise HTTPException(409, "Another dry run is already active for this job")
+        db.execute("DELETE FROM dry_run_artifacts WHERE run_id = %s", (run_id,))
+        return db.execute(
+            """UPDATE application_dry_runs
+               SET state = 'queued', profile_revision_id = %s, preferences_hash = %s,
+                   draft = NULL, fields = NULL, answers = NULL, reason = NULL,
+                   preflight = '{}'::jsonb, diagnostics = '{}'::jsonb,
+                   lease_token = NULL, lease_expires_at = NULL, updated_at = now(),
+                   audit = audit || jsonb_build_array(jsonb_build_object('event', 'requeued', 'at', now()))
+               WHERE id = %s
+               RETURNING id, job_id, state""",
+            (inputs[0], inputs[3], run_id),
+        ).fetchone()
+
+
+@router.post("/autopilot-sweep", dependencies=MUTATION)
+def autopilot_sweep(owner: Owner, limit: int = Query(3, ge=1, le=5)):
+    """Queue up to `limit` top unapplied DIRECT_ATS matches respecting caps and mode."""
+    with connect() as db:
+        control = db.execute("SELECT previews_paused FROM owner WHERE id = %s FOR UPDATE", (owner,)).fetchone()
+        if control and control["previews_paused"]:
+            raise HTTPException(409, "Application previews are paused. Resume them before running autopilot.")
+        inputs = current_inputs(db, owner)
+        if inputs is None:
+            raise HTTPException(409, "Approve a profile before running autopilot")
+        revision, _, prefs, digest = inputs
+        ats_channel = (prefs.get("channels") or {}).get("employer_ats") or {}
+        if not ats_channel.get("enabled"):
+            raise HTTPException(409, "Enable Employer ATS channel in Profile/Settings first")
+        daily_cap = int(ats_channel.get("daily_limit") or 5)
+        today_used = db.execute(
+            """SELECT count(*) AS c FROM application_dry_runs
+               WHERE owner_id = %s
+                 AND state NOT IN ('failed', 'rejected')
+                 AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date""",
+            (owner,),
+        ).fetchone()["c"]
+        remaining = max(0, min(limit, daily_cap - today_used))
+        if remaining == 0:
+            return {"queued": 0, "runs": [], "reason": f"Daily ATS limit ({daily_cap}) reached for today"}
+        floor = int(prefs.get("min_match_score") or 70)
+        candidates = db.execute(
+            """SELECT job.id AS job_id, job.signature, job.ats_type, job.company, job.title,
+                      job.locations, job.workplace, route.destination,
+                      m.score, m.coverage, m.blockers, m.components
+               FROM job_matches m
+               JOIN matchable_jobs job ON job.id = m.job_id AND job.signature = m.job_signature
+               JOIN job_routes route
+                 ON route.profile_revision_id = m.profile_revision_id
+                AND route.job_id = m.job_id
+                AND route.preferences_hash = m.preferences_hash
+                AND route.algorithm = m.algorithm
+                AND route.strategy_revision = %s
+               WHERE m.profile_revision_id = %s
+                 AND m.preferences_hash = %s
+                 AND m.algorithm = %s
+                 AND route.strategy = 'DIRECT_ATS'
+                 AND COALESCE(m.score, 0) >= %s
+                 AND COALESCE(m.components #> '{title,evidence,matched_roles}', '[]'::jsonb) <> '[]'::jsonb
+                 AND NOT EXISTS (
+                     SELECT 1 FROM application_dry_runs d
+                     WHERE d.owner_id = %s AND d.job_id = job.id
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM tracked_applications t
+                     WHERE t.owner_id = %s AND t.company_title_hash = job.company_title_hash AND t.receipt_ref IS NOT NULL
+                 )
+               ORDER BY (COALESCE((m.components #> '{location,evidence,geography_matched}')::text, '') = 'true') DESC,
+                        (m.components #>> '{location,evidence,priority}')::int ASC NULLS LAST,
+                        m.score DESC NULLS LAST
+               LIMIT %s""",
+            (REVISION, revision, digest, ALGORITHM, floor, owner, owner, max(remaining * 4, 12)),
+        ).fetchall()
+
+        queued_runs = []
+        for item in candidates:
+            if len(queued_runs) >= remaining:
+                break
+            preflight = validate_run_preferences(
+                job=dict(item),
+                scored=dict(item),
+                prefs=prefs,
+                usage_today=today_used + len(queued_runs),
+                daily_cap=daily_cap,
+            )
+            if not preflight["passed"]:
+                continue
+            try:
+                destination = inspection_target(item["ats_type"], item["destination"])
+            except ValueError:
+                continue
+            row = db.execute(
+                """INSERT INTO application_dry_runs
+                       (owner_id, profile_revision_id, job_id, preferences_hash, job_signature, ats_type,
+                        destination, preflight, audit)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                           jsonb_build_array(jsonb_build_object('event', 'autopilot_queued', 'detail', %s::text, 'at', now())))
+                   ON CONFLICT (owner_id, job_id) WHERE state IN ('queued', 'inspecting', 'needs_approval')
+                   DO NOTHING
+                   RETURNING id, job_id, state""",
+                (owner, revision, item["job_id"], digest, item["signature"], item["ats_type"], destination, Jsonb(preflight), preflight["summary"][:180]),
+            ).fetchone()
+            if row:
+                queued_runs.append({**row, "company": item["company"], "title": item["title"]})
+        record_audit(db, owner, "dry_run.autopilot_sweep", details={"queued": len(queued_runs)})
+    return {"queued": len(queued_runs), "runs": queued_runs}
+
+
+@router.post("/{run_id}/ai-suggest", dependencies=MUTATION)
+def ai_suggest_answers(owner: Owner, run_id: UUID):
+    """Use the user's configured LLM model (with factual fallback) to draft unmatched text screening answers."""
+    with connect() as db:
+        run = db.execute(
+            """SELECT r.id, r.state, r.fields, r.answers, r.review_version, j.company, j.title, j.description
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               WHERE r.id = %s AND r.owner_id = %s FOR UPDATE OF r""",
+            (run_id, owner),
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Dry run not found")
+        if run["state"] != "needs_approval":
+            raise HTTPException(409, "Open an awaiting-approval preview to draft answers")
+        rev = db.execute(
+            "SELECT facts FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
+            (owner,),
+        ).fetchone()
+        facts = (rev or {}).get("facts") or []
+        details = load_effective_details(db, owner, facts)
+        inputs = current_inputs(db, owner)
+        prefs = inputs[2] if inputs else {}
+        llm_cfg = resolve_llm_config(db, owner)
+
+        fields = list(run["fields"] or [])
+        answers = dict(run["answers"] or {})
+        # Mark sensitive/accommodation fields cleanly first so we never suggest answers for them
+        sanitized = False
+        for field in fields:
+            label_low = (field.get("label") or "").casefold()
+            if any(term in label_low for term in SENSITIVE_LABELS):
+                if field.get("source") != "handoff_required" or field.get("proposal") is not None or field["id"] in answers:
+                    field["source"] = "handoff_required"
+                    field["proposal"] = None
+                    answers.pop(field["id"], None)
+                    sanitized = True
+
+        # 1. Re-run grounded factual proposal on empty text/number/url/tel fields (City, Country, Experience, etc.)
+        grounded_updated = 0
+        empty_fact_targets = [
+            f for f in fields
+            if f.get("type") in {"text", "number", "email", "tel", "url", "textarea"}
+            and f.get("source") != "handoff_required"
+            and not (answers.get(f["id"]) or "").strip()
+        ]
+        if empty_fact_targets:
+            grounded_proposals = propose(empty_fact_targets, facts, prefs, details=details)
+            for orig, prop in zip(empty_fact_targets, grounded_proposals):
+                if prop.get("proposal"):
+                    answers[orig["id"]] = prop["proposal"]
+                    orig["proposal"] = prop["proposal"]
+                    orig["source"] = prop.get("source") or "profile_details"
+                    grounded_updated += 1
+
+        # 2. Only run AI drafting on genuinely open-ended screening questions still empty
+        targets = [
+            f for f in fields
+            if f.get("type") in {"text", "textarea"}
+            and f.get("source") != "handoff_required"
+            and not (answers.get(f["id"]) or "").strip()
+            and not any(kw in (f.get("label") or "").casefold() for kw in ("country", "city", "location", "sponsorship", "authorized", "accommodat", "accessible", "inclusive"))
+        ][:8]
+        if not targets:
+            if grounded_updated or sanitized:
+                db.execute(
+                    """UPDATE application_dry_runs
+                       SET fields = %s, answers = %s, updated_at = now()
+                       WHERE id = %s""",
+                    (Jsonb(fields), Jsonb(answers), run_id),
+                )
+            return {"updated": grounded_updated, "model": "verified_facts" if grounded_updated else "none", "answers": answers, "fields": fields}
+
+        skill_items = [f["value"] for f in facts if f.get("kind") == "skill" and f.get("value")]
+        skills = ", ".join(skill_items[:12])
+        exp_years = next((f["value"] for f in facts if f.get("kind") == "experience_years"), "") or (str(details.get("experience_years")) if details.get("experience_years") is not None else "")
+        name = details.get("full_name") or next((f["value"] for f in facts if f.get("kind") == "name"), "Candidate")
+        headline = details.get("headline") or details.get("current_role_title") or ""
+        model_used = "verified_facts" if grounded_updated else "deterministic"
+
+        if llm_cfg:
+            q_list = [{"id": t["id"], "label": t["label"], "required": bool(t.get("required"))} for t in targets]
+            prompt = (
+                f"Candidate: {name} ({headline}, {exp_years} yrs exp). Verified skills: {skills}.\n"
+                f"Job: {run['title']} at {run['company']}.\n"
+                f"Questions JSON: {q_list}\n"
+                "Return valid JSON object mapping each string question 'id' to a concise, truthful 1-3 sentence applicant answer "
+                "(or short factual value). NEVER fabricate employers, degrees, visa statuses, or demographics."
+            )
+            try:
+                ai_map, model_used = complete_json(
+                    prompt,
+                    system="You draft truthful ATS screening form answers strictly grounded in verified candidate facts.",
+                    config=llm_cfg,
+                )
+            except Exception:
+                ai_map = {}
+        else:
+            ai_map = {}
+
+        updated_count = grounded_updated
+        for field in fields:
+            fid = field["id"]
+            if not any(t["id"] == fid for t in targets):
+                continue
+            val = ai_map.get(fid)
+            if not isinstance(val, str) or not val.strip():
+                label_low = (field.get("label") or "").casefold()
+                if "why" in label_low or "interest" in label_low:
+                    val = (
+                        f"I bring {exp_years or 'hands-on'} years of experience in {skills or headline} "
+                        f"and am excited to contribute to {run['company']}'s {run['title']} initiatives."
+                    )
+                elif "summary" in label_low or "about you" in label_low or "cover letter" in label_low:
+                    val = f"{headline or name}: verified experience across {skills}."
+            if isinstance(val, str) and val.strip():
+                clean_val = val.strip()[:1200]
+                answers[fid] = clean_val
+                field["proposal"] = clean_val
+                field["source"] = f"ai_copilot ({model_used})"
+                updated_count += 1
+
+        db.execute(
+            """UPDATE application_dry_runs
+               SET fields = %s, answers = %s, updated_at = now()
+               WHERE id = %s""",
+            (Jsonb(fields), Jsonb(answers), run_id),
+        )
+    return {"updated": updated_count, "model": model_used, "answers": answers, "fields": fields}

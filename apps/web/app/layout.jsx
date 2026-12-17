@@ -1,4 +1,6 @@
-import './workspace.css';
+import './styles/tokens.css';
+import './styles/tailwind.css';
+import './styles/workspace.css';
 
 export const metadata = {
   title: 'Jobmate Workspace',
@@ -6,5 +8,9 @@ export const metadata = {
 };
 
 export default function Layout({ children }) {
-  return <html lang="en"><body>{children}</body></html>;
+  return (
+    <html lang="en">
+      <body>{children}</body>
+    </html>
+  );
 }

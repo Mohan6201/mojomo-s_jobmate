@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import re
 from io import BytesIO
 from pathlib import Path
@@ -11,16 +13,42 @@ WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 HEADINGS = {
     "skills": "skill", "technical skills": "skill", "core skills": "skill",
+    "skills & tools": "skill", "skills and tools": "skill", "core competencies": "skill",
+    "technical proficiencies": "skill", "tools & technologies": "skill", "technologies": "skill",
     "work experience": "experience", "professional experience": "experience",
     "employment": "experience", "employment history": "experience",
+    "work history": "experience", "career history": "experience",
     "experience": "experience", "education": "education", "qualifications": "education",
+    "academic background": "education",
     "summary": None, "professional summary": None, "certifications": None,
     "projects": None, "interests": None, "achievements": None,
     "personal details": None, "contact": None, "links": None,
 }
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
-URL = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+URL = re.compile(
+    r"(?:https?://[^\s<>|]+|(?:www\.)?(?:linkedin\.com|github\.com|gitlab\.com|bitbucket\.org)/[^\s<>|]+|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:vercel\.app|netlify\.app|github\.io|pages\.dev|dev|me)(?:/[^\s<>|]*)?)",
+    re.IGNORECASE,
+)
 PHONE = re.compile(r"(?<![\w./])\+?[0-9][0-9 ()-]{7,20}[0-9](?![\w./])")
+YEARS_EXPERIENCE = re.compile(
+    r"\b(\d{1,2}(?:\.\d{1,2})?)\+?\s+years?\s+(?:of\s+)?(?:[a-z]+\s+){0,3}experience\b",
+    re.IGNORECASE,
+)
+BULLET_START = re.compile(r"^(?:[•●○■□▪▫‣⁃\-\*]|(?:\d{1,2}[.)]))\s+")
+MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10,
+    "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+DATE_RANGE = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(20\d{2}|19\d{2})\s*[-–—to]+\s*(present|current|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(20\d{2}|19\d{2}))\b",
+    re.IGNORECASE,
+)
+NAME_IGNORE = {
+    "resume", "résumé", "curriculum vitae", "cv", "profile", "summary",
+    "contact", "personal details", "skills", "experience", "education",
+}
 
 
 class ResumeError(ValueError):
@@ -96,47 +124,140 @@ def extract_text(filename: str, data: bytes) -> str:
     return text
 
 
+def is_likely_name(line: str) -> bool:
+    cleaned = line.strip()
+    if not cleaned or len(cleaned) > 60 or cleaned.casefold() in NAME_IGNORE:
+        return False
+    if "@" in cleaned or URL.search(cleaned) or any(char.isdigit() for char in cleaned):
+        return False
+    words = cleaned.split()
+    if not 2 <= len(words) <= 4:
+        return False
+    return all(re.fullmatch(r"[A-Za-z][A-Za-z'.-]{0,24}", word) for word in words)
+
+
+def should_merge_continuation(previous: dict | None, kind: str, line: str) -> bool:
+    if not previous or previous["kind"] != kind:
+        return False
+    if BULLET_START.match(line) or re.search(r"\b(?:19|20)\d{2}\b", line):
+        return False
+    prev_text = previous["value"].rstrip()
+    if not prev_text or prev_text[-1] in ".!?":
+        return False
+    return line[0].islower() or prev_text[-1] in ",;:-" or len(prev_text) < 85
+
+
 def extract_candidates(text: str) -> list[dict]:
     result = []
     seen = set()
     section = None
+    last_block = None
 
     def add(kind: str, value: str, line: int, evidence: str):
         value = value.strip()
         key = (kind, value.casefold())
         if len(result) < 300 and 0 < len(value) <= 1200 and key not in seen:
             seen.add(key)
-            result.append({"id": len(result) + 1, "kind": kind, "value": value,
-                           "line": line, "evidence": evidence[:1600]})
+            item = {"id": len(result) + 1, "kind": kind, "value": value,
+                    "line": line, "evidence": evidence[:1600]}
+            result.append(item)
+            return item
+        return None
 
     for line_number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line:
+            last_block = None
             continue
         header, colon, remainder = line.partition(":")
         normalized = header.casefold().strip()
         if normalized in HEADINGS:
             section = HEADINGS[normalized]
+            last_block = None
             if not colon or not remainder.strip():
                 continue
             line = remainder.strip()
         elif line.isupper() and len(line) <= 50 and len(line.split()) > 1:
             # Unknown headings must not extend an earlier skills block.
             section = None
+            last_block = None
 
+        if line_number <= 3 and section is None and not any(c["kind"] == "name" for c in result):
+            if is_likely_name(line):
+                add("name", line, line_number, raw.strip())
         if line_number <= 10 or section is None:
             for match in EMAIL.finditer(line):
                 add("email", match[0], line_number, raw.strip())
             for match in URL.finditer(line):
-                add("link", match[0].rstrip(".,);]"), line_number, raw.strip())
+                start = match.start()
+                if start > 0 and line[start - 1] == "@":
+                    continue
+                link_val = match[0].rstrip(".,);]")
+                if not link_val.lower().startswith(("http://", "https://")):
+                    link_val = "https://" + link_val
+                add("link", link_val, line_number, raw.strip())
+            if not any(c["kind"] == "experience_years" for c in result):
+                if exp_match := YEARS_EXPERIENCE.search(line):
+                    years = exp_match[1]
+                    if 0 <= float(years) <= 75:
+                        add("experience_years", years, line_number, raw.strip())
         if line_number <= 6 and section is None and not URL.search(line):
             for match in PHONE.finditer(line):
                 digits = sum(char.isdigit() for char in match[0])
                 if 10 <= digits <= 15:
                     add("phone", match[0], line_number, raw.strip())
         if section == "skill":
-            for skill in re.split(r"[,;|•]+", line):
+            last_block = None
+            for skill in re.split(r"[,;|•●]+", line):
                 add("skill", skill.strip(" -–*\t"), line_number, raw.strip())
         elif section in {"education", "experience"}:
-            add(section, line.strip("• \t"), line_number, raw.strip())
+            cleaned = BULLET_START.sub("", line).strip("•● \t")
+            if cleaned and should_merge_continuation(last_block, section, line):
+                merged = (last_block["value"] + " " + cleaned).strip()
+                if len(merged) <= 1200:
+                    seen.discard((section, last_block["value"].casefold()))
+                    last_block["value"] = merged
+                    last_block["evidence"] = (last_block["evidence"] + " " + raw.strip())[:1600]
+                    seen.add((section, merged.casefold()))
+                    continue
+            last_block = add(section, cleaned, line_number, raw.strip())
+    if not any(c["kind"] == "experience_years" for c in result):
+        months = estimate_experience_months(result)
+        if months > 0:
+            years_str = f"{round(months / 12, 1):g}"
+            add("experience_years", years_str, 1, "Calculated from résumé experience date ranges")
     return result
+
+
+def estimate_experience_months(candidates: list[dict]) -> int:
+    from datetime import date
+
+    today = date.today()
+    intervals = []
+    for item in candidates:
+        if item["kind"] != "experience":
+            continue
+        for m in DATE_RANGE.finditer(item["value"]):
+            start_m = MONTHS[m[1].lower()]
+            start_y = int(m[2])
+            start_idx = start_y * 12 + (start_m - 1)
+            end_raw = m[3].strip().lower()
+            if end_raw in {"present", "current"}:
+                end_idx = today.year * 12 + (today.month - 1)
+            else:
+                parts = end_raw.split()
+                end_m = MONTHS[parts[0]]
+                end_y = int(parts[1])
+                end_idx = end_y * 12 + (end_m - 1)
+            if end_idx >= start_idx:
+                intervals.append((start_idx, end_idx + 1))
+    if not intervals:
+        return 0
+    intervals.sort()
+    merged = [intervals[0]]
+    for start_idx, end_idx in intervals[1:]:
+        if start_idx <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end_idx))
+        else:
+            merged.append((start_idx, end_idx))
+    return sum(end - start for start, end in merged)

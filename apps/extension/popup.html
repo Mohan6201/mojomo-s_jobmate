@@ -11,10 +11,16 @@
     <main>
       <h1>Jobmate Companion</h1>
       <p id="status" role="status">Checking this tab…</p>
+      <button id="capture" type="button" hidden>Capture &amp; AI Score Now</button>
       <button id="review" type="button" hidden>Review in Jobmate</button>
       <button id="confirmation" type="button" hidden>Check confirmation</button>
+      <section id="token-box">
+        <label for="api-token">API Token (from Settings → Security)</label>
+        <input id="api-token" type="password" placeholder="jm_pat_..." autocomplete="off">
+      </section>
       <section id="autofill" hidden>
-        <label for="answers">Paste approved answers</label>
+        <button id="auto-load" type="button">Auto-Load Approved Run (with Token)</button>
+        <label for="answers">Or paste approved answers packet</label>
         <textarea id="answers" rows="2" maxlength="256000"></textarea>
         <button id="preview" type="button">Review autofill</button>
         <div id="review-fields"></div>

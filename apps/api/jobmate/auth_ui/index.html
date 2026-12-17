@@ -4,55 +4,210 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Sign in · Jobmate</title>
+  <link rel="stylesheet" href="/auth/tokens.css">
   <link rel="stylesheet" href="/auth/login.css">
   <script src="/auth/login.js" defer></script>
 </head>
 <body>
-  <main>
+  <div class="ambient-bg" aria-hidden="true"></div>
+  <main class="auth-shell">
     <section class="welcome" aria-labelledby="welcome-title">
-      <a class="brand" href="/" aria-label="Jobmate home"><span aria-hidden="true">J</span> Jobmate</a>
-      <h2 id="welcome-title">Track every opening in one place</h2>
-      <ul><li>Review matches and evidence</li><li>Prepare application answers</li><li>Track employer receipts</li></ul>
-    </section>
-    <section class="card" aria-labelledby="title">
-      <h1 id="title">Sign in</h1>
-      <p id="notice" role="status" aria-live="polite"></p>
-      <div id="guest" hidden>
-        <button id="google" type="button" class="secondary" hidden>Continue with Google</button>
-        <form id="login">
-          <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
-          <label for="login-password">Password</label>
-          <div class="password-row">
-            <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256">
-            <button id="password-visibility" type="button" class="secondary" aria-controls="login-password" aria-pressed="false">Show</button>
+      <div class="welcome-grid-overlay" aria-hidden="true"></div>
+      <div class="welcome-glow" aria-hidden="true"></div>
+      <div class="welcome-inner">
+        <header class="welcome-top">
+          <a class="brand" href="/" aria-label="Jobmate home">
+            <span class="brand-mark" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </span>
+            <span class="brand-word">Jobmate</span>
+            <span class="brand-tag">OS</span>
+          </a>
+          <div class="welcome-controls">
+            <span id="live-pill" class="live-pill" title="Real-time API health probe">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="live-pill-text">Connecting…</span>
+            </span>
+            <button id="theme-toggle" class="theme-btn" type="button" aria-label="Switch color theme">Theme: Auto</button>
           </div>
-          <button type="submit">Sign in</button>
-        </form>
-        <button id="show-setup" class="text-button" type="button" hidden>Create owner account</button>
+        </header>
+
+        <div class="welcome-copy">
+          <p class="eyebrow">Real-Time Career Autopilot</p>
+          <h2 id="welcome-title">First in line for high-fit engineering roles.</h2>
+          <p class="lead">
+            Automated ATS board monitoring, headless form pre-fills, Gmail OAuth alert radar, and zero-trust owner authentication in one private workspace.
+          </p>
+
+          <div class="telemetry-strip" aria-label="Live platform telemetry">
+            <div class="t-metric">
+              <span class="t-metric-label">Live Jobs</span>
+              <strong class="t-metric-val" id="metric-jobs">—</strong>
+            </div>
+            <div class="t-metric">
+              <span class="t-metric-label">ATS Sources</span>
+              <strong class="t-metric-val" id="metric-boards">—</strong>
+            </div>
+            <div class="t-metric">
+              <span class="t-metric-label">WebSocket Engine</span>
+              <strong class="t-metric-val" id="metric-ws">Ready</strong>
+            </div>
+          </div>
+
+          <div class="telemetry-cards" aria-label="Platform architecture highlights">
+            <article class="t-card">
+              <div class="t-card-head">
+                <span class="t-icon" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                  </svg>
+                </span>
+                <strong>Live ATS Inspection Console</strong>
+                <span class="t-badge">WebSocket</span>
+              </div>
+              <p>Playwright Chromium captures live employer forms, validates location &amp; mode rules, and pauses safely before submit.</p>
+            </article>
+
+            <article class="t-card">
+              <div class="t-card-head">
+                <span class="t-icon" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>
+                  </svg>
+                </span>
+                <strong>Gmail OAuth &amp; OTP Sync</strong>
+                <span class="t-badge">OAuth 2.0</span>
+              </div>
+              <p>Streams LinkedIn &amp; Naukri alerts, 6-digit verification codes, and recruiter reply drafts via scoped Gmail API tokens.</p>
+            </article>
+
+            <article class="t-card">
+              <div class="t-card-head">
+                <span class="t-icon" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  </svg>
+                </span>
+                <strong>Zero-Trust Vault &amp; Member Isolation</strong>
+                <span class="t-badge">AEAD</span>
+              </div>
+              <p>Fernet-SHA256 encrypted secrets, strict CSP, PKCE S256 Google SSO, and isolated private workspaces per member.</p>
+            </article>
+          </div>
+        </div>
+
+        <footer class="welcome-foot">
+          <span>Loopback isolated · No telemetry leaves your node</span>
+          <span class="foot-sep" aria-hidden="true">·</span>
+          <span>Human approval required on every submit</span>
+        </footer>
       </div>
-      <div id="setup" hidden>
-        <p>Enter the one-time setup code issued for your email.</p>
-        <form id="setup-form">
-          <label>Email <input name="email" type="email" autocomplete="username" required maxlength="254"></label>
-          <label>Setup code <input name="setup_token" autocomplete="off" spellcheck="false" required minlength="43" maxlength="43"></label>
-          <label>Password <input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
-          <label>Confirm password <input name="confirmation" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>
-          <button type="submit">Create account</button>
-        </form>
-        <button id="back" class="text-button" type="button">Back to sign in</button>
-      </div>
-      <div id="signed-in" hidden>
-        <p id="owner-email" class="account-email"></p>
-        <p id="auth-methods"></p>
-        <p><a class="workspace-link" id="workspace-link" href="/workspace/">Open Jobmate workspace</a></p>
-        <a id="local-docs" href="/docs" hidden>Open API workspace</a>
-        <p id="connect-hint" hidden>Sign out and sign in with your password again to connect Google.</p>
-        <button id="link" type="button" class="secondary" hidden>Connect Google</button>
-        <details class="session-panel"><summary>Session controls</summary>
-          <p>Sign out other browsers and devices. This browser stays signed in.</p>
-          <button id="logout-others" type="button" class="secondary">Sign out other sessions</button>
-        </details>
-        <button id="logout" type="button" class="text-button">Sign out</button>
+    </section>
+
+    <section class="card" aria-labelledby="title">
+      <div class="card-inner">
+        <div class="card-kicker" id="card-kicker">Workspace Access</div>
+        <h1 id="title">Sign in</h1>
+        <p class="card-sub" id="subtitle">Authenticate to enter your live placement workspace.</p>
+        <p id="notice" role="status" aria-live="polite"></p>
+
+        <div id="guest" hidden>
+          <button id="google" type="button" class="google-btn" hidden>
+            <svg class="google-g" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+              <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+              <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+              <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+            </svg>
+            <span>Continue with Google</span>
+          </button>
+
+          <p id="google-policy-note" class="sso-hint" hidden></p>
+
+          <div id="sso-divider" class="divider" hidden><span>or continue with email</span></div>
+
+          <div id="auth-tabs" class="auth-tabs" role="tablist" aria-label="Authentication mode" hidden>
+            <button id="tab-signin" type="button" role="tab" aria-selected="true" class="auth-tab is-active">Sign in</button>
+            <button id="tab-signup" type="button" role="tab" aria-selected="false" class="auth-tab">Create account</button>
+          </div>
+
+          <form id="login">
+            <label id="register-name-field" hidden>
+              <span>Full name</span>
+              <input id="register-name" name="display_name" type="text" autocomplete="name" maxlength="120" placeholder="Alex Rivera">
+            </label>
+            <label>
+              <span>Email address</span>
+              <input name="email" type="email" autocomplete="username" required maxlength="254" placeholder="you@example.com">
+            </label>
+            <div class="field-group">
+              <label for="login-password">Password</label>
+              <div class="password-row">
+                <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="••••••••••••">
+                <button id="password-visibility" type="button" class="secondary toggle-pw" aria-controls="login-password" aria-pressed="false">Show</button>
+              </div>
+            </div>
+            <label id="register-confirm-field" hidden>
+              <span>Confirm password</span>
+              <input id="register-confirm" name="confirmation" type="password" autocomplete="new-password" maxlength="256" placeholder="••••••••••••">
+            </label>
+            <button id="submit-auth-btn" type="submit" class="primary-btn">
+              <span id="submit-auth-label">Enter live workspace</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14M12 5l7 7-7 7"/>
+              </svg>
+            </button>
+          </form>
+        </div>
+
+        <div id="signed-in" hidden>
+          <div class="account-pill">
+            <div class="account-avatar" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+              </svg>
+            </div>
+            <div>
+              <p id="owner-email" class="account-email"></p>
+              <p id="auth-methods" class="auth-methods"></p>
+            </div>
+          </div>
+          <a class="workspace-link" id="workspace-link" href="/workspace/">
+            <span>Open Jobmate workspace</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+              <path d="M5 12h14M12 5l7 7-7 7"/>
+            </svg>
+          </a>
+          <a id="local-docs" class="docs-link" href="/docs" hidden>Open OpenAPI / Swagger Docs</a>
+          <p id="connect-hint" class="sso-hint" hidden>Sign out and sign in with your password again to connect Google.</p>
+          <button id="link" type="button" class="google-btn" hidden>
+            <svg class="google-g" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+              <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+              <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+              <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+            </svg>
+            <span>Connect Google Sign-In</span>
+          </button>
+          <details class="session-panel"><summary>Session controls</summary>
+            <p>Sign out other browsers and devices. This browser stays signed in.</p>
+            <button id="logout-others" type="button" class="secondary">Sign out other sessions</button>
+          </details>
+          <button id="logout" type="button" class="text-button">Sign out</button>
+        </div>
+
+        <div class="security-strip" aria-label="Security guarantees">
+          <span>PKCE S256</span>
+          <span aria-hidden="true">·</span>
+          <span>SameSite=Strict</span>
+          <span aria-hidden="true">·</span>
+          <span>Fernet Vault</span>
+          <span aria-hidden="true">·</span>
+          <span>Tenant Isolated</span>
+        </div>
       </div>
     </section>
   </main>

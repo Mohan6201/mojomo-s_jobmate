@@ -64,3 +64,6 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.route(applied=True)["strategy"], "SKIP")
         self.assertEqual(self.route(preferences={"blocked_employers": ["ACME"]})["strategy"], "SKIP")
         self.assertEqual(self.route(preferences={"channels": {}})["strategy"], "SKIP")
+        ext = self.route(job={"ats_type": "workday", "apply_url": "https://trimble.wd1.myworkdayjobs.com/en-US/job/123"})
+        self.assertEqual(ext["strategy"], "SKIP")
+        self.assertIn("External board (workday)", ext["reason"])

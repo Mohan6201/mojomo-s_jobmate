@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Synchronized Midnight Obsidian Slate + Luminous Emerald Studio tokens */
+:root {
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --jm-bg: #f8fafc;
+  --jm-surface: #ffffff;
+  --jm-elevated: #f1f5f9;
+  --jm-border: rgba(15, 23, 42, 0.10);
+  --jm-border-strong: rgba(15, 23, 42, 0.20);
+  --jm-text: #0f172a;
+  --jm-muted: #475569;
+  --jm-accent: #059669;
+  --jm-accent-strong: #047857;
+  --jm-accent-ink: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --jm-bg: #090b0f;
+    --jm-surface: #10131a;
+    --jm-elevated: #161b24;
+    --jm-border: rgba(148, 163, 184, 0.14);
+    --jm-border-strong: rgba(148, 163, 184, 0.25);
+    --jm-text: #f1f5f9;
+    --jm-muted: #94a3b8;
+    --jm-accent: #10b981;
+    --jm-accent-strong: #34d399;
+    --jm-accent-ink: #051b14;
+  }
+}
+
+:root[data-theme="dark"] {
+  --jm-bg: #090b0f;
+  --jm-surface: #10131a;
+  --jm-elevated: #161b24;
+  --jm-border: rgba(148, 163, 184, 0.14);
+  --jm-border-strong: rgba(148, 163, 184, 0.25);
+  --jm-text: #f1f5f9;
+  --jm-muted: #94a3b8;
+  --jm-accent: #10b981;
+  --jm-accent-strong: #34d399;
+  --jm-accent-ink: #051b14;
+}
+
+@keyframes jm-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes jm-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes jm-drawer-in {
+  from {
+    opacity: 0.72;
+    transform: translateX(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes jm-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(100%) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes jm-stagger-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.jm-animate-modal {
+  animation: jm-modal-in 190ms var(--ease-out) both;
+}
+
+.jm-animate-drawer {
+  animation: jm-drawer-in 260ms var(--ease-drawer) both;
+}
+
+.jm-animate-toast {
+  animation: jm-toast-in 240ms var(--ease-out) both;
+}
+
+.jm-animate-backdrop {
+  animation: jm-fade-in 160ms var(--ease-out) both;
+}
+
+.jm-stagger-item {
+  animation: jm-stagger-in 220ms var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jm-animate-modal,
+  .jm-animate-drawer,
+  .jm-animate-toast,
+  .jm-animate-backdrop,
+  .jm-stagger-item {
+    animation-name: jm-fade-in;
+    animation-duration: 140ms;
+  }
+}

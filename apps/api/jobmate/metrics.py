@@ -38,7 +38,7 @@ def snapshot(db):
         "SELECT count(*) AS total FROM tracked_applications WHERE receipt_ref IS NOT NULL"
     ).fetchone()["total"]
     paused = db.execute(
-        "SELECT coalesce((SELECT previews_paused::int FROM owner WHERE id = 1), 0) AS paused"
+        "SELECT count(*) FILTER (WHERE previews_paused)::int AS paused FROM owner"
     ).fetchone()["paused"]
     return (
         ("ingestion_boards", "Boards with ingestion attempts recorded.", {"": ingestion["boards"]}),

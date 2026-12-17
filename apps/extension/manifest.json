@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Jobmate Companion",
-  "version": "0.3.0",
-  "description": "Review and save an employer job posting in your local Jobmate workspace.",
-  "permissions": ["activeTab", "scripting"],
+  "version": "0.4.0",
+  "description": "Capture LinkedIn, Naukri, Workday, Greenhouse, Lever, and Ashby postings and autofill under review.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1:18080/*", "http://localhost:18080/*"],
   "action": {
     "default_title": "Jobmate Companion",
     "default_popup": "popup.html"

@@ -14,15 +14,43 @@ ALIASES = {
 CITIES = {
     **dict.fromkeys(("chennai", "bengaluru", "hyderabad", "pune", "mumbai", "delhi",
                      "gurugram", "noida", "kolkata", "kochi", "ahmedabad"), "india"),
-    **dict.fromkeys(("new york", "san francisco", "seattle", "austin", "chicago", "boston",
-                     "los angeles", "washington dc"), "united states"),
+    **dict.fromkeys(("new york", "new york city", "nyc", "san francisco", "seattle", "austin",
+                     "chicago", "boston", "los angeles", "washington dc", "miami", "philadelphia",
+                     "pittsburgh", "raleigh", "denver", "atlanta", "dallas", "houston", "phoenix",
+                     "portland", "minneapolis", "detroit", "charlotte", "san diego", "san jose"),
+                    "united states"),
 }
-COUNTRIES = {"india", "united states", "united kingdom", "canada", "australia", "germany", "singapore",
-             "united arab emirates", "ireland", "netherlands", "new zealand"}
+COUNTRIES = {
+    "india", "united states", "united kingdom", "canada", "australia", "germany", "singapore",
+    "united arab emirates", "ireland", "republic of ireland", "netherlands", "new zealand",
+    "spain", "sweden", "france", "poland", "portugal", "italy", "japan", "brazil", "mexico",
+    "south korea", "israel", "switzerland", "denmark", "norway", "finland", "austria", "belgium",
+}
 MODE = re.compile(r"\b(remote|hybrid|on[- ]?site)\b", re.I)
+ONLY_LOCK = re.compile(r"\bonly\b", re.I)
 EXCLUSIONS = re.compile(r"\b(except|excluding|exclude|excluded|not eligible|outside)\b")
 AMBIGUOUS = {"apac", "emea", "americas", "asia", "europe", "north america", "flexible",
              "multiple locations", "various locations", "not specified", "unspecified", "only"}
+REGION_COUNTRIES = {
+    "europe": {"germany", "united kingdom", "ireland", "republic of ireland", "netherlands", "spain",
+               "sweden", "france", "poland", "portugal", "italy", "switzerland", "denmark", "norway",
+               "finland", "austria", "belgium"},
+    "eu": {"germany", "ireland", "republic of ireland", "netherlands", "spain", "sweden", "france",
+           "poland", "portugal", "italy", "denmark", "norway", "finland", "austria", "belgium"},
+    "north america": {"united states", "canada", "mexico"},
+    "americas": {"united states", "canada", "mexico", "brazil"},
+    "latam": {"mexico", "brazil"},
+    "latin america": {"mexico", "brazil"},
+    "apac": {"india", "singapore", "australia", "new zealand", "japan", "south korea"},
+    "asia": {"india", "singapore", "japan", "south korea"},
+}
+ANYWHERE_REMOTE = {"remote", "anywhere", "worldwide", "global", "remote anywhere",
+                   "remote any location", "any location"}
+
+
+def is_anywhere_remote(value: str) -> bool:
+    clean = " ".join(re.findall(r"[^\W_]+", (value or "").casefold()))
+    return clean in ANYWHERE_REMOTE
 
 
 def location_key(value):
@@ -42,6 +70,18 @@ def includes(text, place):
 def countries_of(place):
     explicit = {name for name in COUNTRIES if includes(place, name)}
     return explicit or {name for city, name in CITIES.items() if includes(place, city)}
+
+
+def regional_countries_of(raw_value, place):
+    countries = countries_of(place)
+    if countries:
+        return countries
+    for region, members in REGION_COUNTRIES.items():
+        if includes(place, region):
+            return members
+    if ONLY_LOCK.search(raw_value or "") and includes(place, "emea"):
+        return REGION_COUNTRIES["europe"] | {"united arab emirates", "israel"}
+    return set()
 
 
 def without_countries(place, countries):
@@ -76,8 +116,39 @@ def compare_location(offered, desired, workplace):
     return False
 
 
-def geography_match(offered, requested, workplace):
-    choices = [compare_location(place, wanted, workplace)
-               for value in offered if (place := location_key(value))
-               for choice in requested if (wanted := location_key(choice))]
+def geography_match(offered, requested, workplace, *, allowed_countries=None):
+    choices = []
+    preferred_countries = set(allowed_countries or ())
+    if not preferred_countries:
+        for raw_choice in requested:
+            if not is_anywhere_remote(raw_choice):
+                preferred_countries.update(countries_of(location_key(raw_choice)))
+
+    offered_pairs = [(val, location_key(val)) for val in offered]
+    explicit_offered_countries = {c for val, place in offered_pairs for c in regional_countries_of(val, place)}
+
+    for raw_choice in requested:
+        if is_anywhere_remote(raw_choice) and workplace == "remote":
+            if explicit_offered_countries and preferred_countries and explicit_offered_countries.isdisjoint(preferred_countries):
+                choices.append(False)
+                continue
+            for value, place in offered_pairs:
+                if EXCLUSIONS.search(place):
+                    choices.append(None)
+                    continue
+                offered_countries = regional_countries_of(value, place)
+                # Country- or region-locked remote postings (e.g. "Germany (Remote)", "Europe Only")
+                # only match generic "Remote" if the region overlaps preferred/authorized countries.
+                if offered_countries and preferred_countries and offered_countries.isdisjoint(preferred_countries):
+                    choices.append(False)
+                else:
+                    choices.append(True)
+            continue
+        wanted = location_key(raw_choice)
+        if not wanted:
+            continue
+        for value in offered:
+            if not (place := location_key(value)):
+                continue
+            choices.append(compare_location(place, wanted, workplace))
     return True if True in choices else None if not choices or None in choices else False

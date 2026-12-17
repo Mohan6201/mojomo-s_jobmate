@@ -47,6 +47,51 @@ class ResumeTests(unittest.TestCase):
             with self.subTest(filename=filename), self.assertRaises(ResumeError):
                 extract_text(filename, data)
 
+    def test_extracts_name_years_and_merges_wrapped_lines(self):
+        text = (
+            "Mohana Srinivasan\n"
+            "Senior DevOps Engineer with 6.5 years of experience\n"
+            "EXPERIENCE\n"
+            "• Designed multi-region Kubernetes clusters on AWS\n"
+            "with automated Terraform modules and GitOps.\n"
+            "• Built zero-downtime CI/CD pipelines."
+        )
+        candidates = extract_candidates(text)
+        by_kind = {}
+        for item in candidates:
+            by_kind.setdefault(item["kind"], []).append(item["value"])
+        self.assertEqual(by_kind.get("name"), ["Mohana Srinivasan"])
+        self.assertEqual(by_kind.get("experience_years"), ["6.5"])
+        self.assertEqual(by_kind.get("experience"), [
+            "Designed multi-region Kubernetes clusters on AWS with automated Terraform modules and GitOps.",
+            "Built zero-downtime CI/CD pipelines.",
+        ])
+
+    def test_extracts_schemeless_links_black_circle_bullets_and_date_range_years(self):
+        text = (
+            "Mohana Srinivasan\n"
+            "mohandevopssme@gmail.com | +91 8098885683 | linkedin.com/in/mohan6201 | github.com/Mohan6201 | m-s-r-portfolio.vercel.app\n"
+            "Skills & Tools: AWS, Terraform, Docker\n"
+            "EXPERIENCE\n"
+            "AWS DevOps Engineer Nov 2025 – Jun 2026\n"
+            "● Automated EKS deployments.\n"
+            "Site Engineer Nov 2018 – Dec 2020\n"
+            "● Managed power grid infrastructure."
+        )
+        candidates = extract_candidates(text)
+        links = [c["value"] for c in candidates if c["kind"] == "link"]
+        skills = [c["value"] for c in candidates if c["kind"] == "skill"]
+        years = [c["value"] for c in candidates if c["kind"] == "experience_years"]
+        exp = [c["value"] for c in candidates if c["kind"] == "experience"]
+        self.assertEqual(links, [
+            "https://linkedin.com/in/mohan6201",
+            "https://github.com/Mohan6201",
+            "https://m-s-r-portfolio.vercel.app",
+        ])
+        self.assertEqual(skills, ["AWS", "Terraform", "Docker"])
+        self.assertEqual(years, ["2.8"])
+        self.assertIn("Automated EKS deployments.", exp)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,8 @@ WORKDIR /web
 ENV NEXT_TELEMETRY_DISABLED=1
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
-COPY apps/web/next.config.mjs ./
+COPY apps/web/next.config.mjs apps/web/postcss.config.mjs apps/web/tsconfig.json ./
+COPY apps/web/public ./public
 COPY apps/web/app ./app
 RUN npm run build
 

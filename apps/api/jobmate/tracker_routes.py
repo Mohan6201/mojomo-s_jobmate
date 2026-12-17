@@ -7,6 +7,7 @@ from pydantic import Field, StringConstraints
 
 from .auth import require_owner, require_same_origin
 from .db import connect
+from .dry_run_plan import compute_run_progress
 from .models import StrictModel
 from .tracking import TRANSITIONS, application_key, public_posting_url, validate_receipt, validate_transition
 
@@ -87,6 +88,30 @@ def list_applications(owner: Owner, state: State | None = None, limit: int = Que
                 AND (%s::text IS NULL OR state = %s) ORDER BY updated_at DESC LIMIT %s""",
             (owner, state, state, limit),
         ).fetchall()
+        for r in rows:
+            dr = None
+            if r.get("job_id"):
+                dr = db.execute(
+                    """SELECT id, ats_type, state, fields, answers, audit, updated_at
+                       FROM application_dry_runs
+                       WHERE owner_id = %s AND job_id = %s
+                       ORDER BY updated_at DESC LIMIT 1""",
+                    (owner, r["job_id"]),
+                ).fetchone()
+            if dr:
+                prog = compute_run_progress(
+                    state=dr["state"],
+                    audit=dr.get("audit"),
+                    fields=dr.get("fields"),
+                    answers=dr.get("answers"),
+                    tracked_state=r["state"],
+                    receipt_ref=r.get("receipt_ref"),
+                )
+                r["dry_run"] = {"id": dr["id"], "ats_type": dr["ats_type"], "state": dr["state"], **prog}
+            elif r.get("receipt_ref") or r["state"] in {"applied", "replied", "interview", "offer"}:
+                r["dry_run"] = {"id": None, "progress_pct": 100, "form_pct": 100, "current_stage": "Submitted & receipt verified"}
+            else:
+                r["dry_run"] = {"id": None, "progress_pct": 10 if r["state"] == "saved" else 20, "form_pct": 0, "current_stage": f"Tracked ({r['state'].replace('_', ' ')})"}
     return {"applications": rows}
 
 
@@ -104,6 +129,32 @@ def read_application(owner: Owner, application_id: UUID):
             """SELECT state, note, occurred_at FROM application_tracking_events
                WHERE application_id = %s ORDER BY id""", (application_id,),
         ).fetchall()
+        dr = None
+        if row.get("job_id"):
+            dr = db.execute(
+                """SELECT id, ats_type, state, reason, fields, answers, audit, updated_at
+                   FROM application_dry_runs
+                   WHERE owner_id = %s AND job_id = %s
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (owner, row["job_id"]),
+            ).fetchone()
+        if dr:
+            prog = compute_run_progress(
+                state=dr["state"],
+                audit=dr.get("audit"),
+                fields=dr.get("fields"),
+                answers=dr.get("answers"),
+                tracked_state=row["state"],
+                receipt_ref=row.get("receipt_ref"),
+            )
+            row["dry_run"] = {
+                "id": dr["id"],
+                "ats_type": dr["ats_type"],
+                "state": dr["state"],
+                "reason": dr.get("reason"),
+                "audit": dr.get("audit") or [],
+                **prog,
+            }
     return row
 
 

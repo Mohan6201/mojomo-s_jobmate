@@ -1,0 +1,84 @@
+:root {
+  color-scheme: light dark;
+  --font-sans: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font-display: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --radius-sm: 8px;
+  --radius-md: 11px;
+  --radius-lg: 18px;
+  --radius: var(--radius-lg);
+
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  --canvas: #f8fafc;
+  --surface: #ffffff;
+  --surface-subtle: #f1f5f9;
+  --ink: #0f172a;
+  --muted: #475569;
+  --line: rgba(15, 23, 42, 0.11);
+  --control: rgba(15, 23, 42, 0.2);
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-ink: #ffffff;
+  --tint: rgba(16, 185, 129, 0.1);
+  --nav: #090d14;
+  --nav-hover: rgba(255, 255, 255, 0.08);
+  --nav-border: rgba(255, 255, 255, 0.12);
+  --nav-text: #cbd5e1;
+  --lime: #34d399;
+  --lime-hover: #6ee7b7;
+  --focus: #10b981;
+
+  font: 15px/1.55 var(--font-sans);
+  color: var(--ink);
+  background: var(--canvas);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --canvas: #090b0f;
+    --surface: #10131a;
+    --surface-subtle: #161b24;
+    --ink: #f1f5f9;
+    --muted: #94a3b8;
+    --line: rgba(148, 163, 184, 0.14);
+    --control: rgba(148, 163, 184, 0.24);
+    --accent: #10b981;
+    --accent-hover: #34d399;
+    --accent-ink: #051b14;
+    --tint: rgba(16, 185, 129, 0.14);
+    --nav: #06080b;
+    --nav-hover: rgba(255, 255, 255, 0.08);
+    --nav-border: rgba(148, 163, 184, 0.14);
+    --nav-text: #cbd5e1;
+    --lime: #34d399;
+    --lime-hover: #6ee7b7;
+    --focus: #34d399;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #090b0f;
+  --surface: #10131a;
+  --surface-subtle: #161b24;
+  --ink: #f1f5f9;
+  --muted: #94a3b8;
+  --line: rgba(148, 163, 184, 0.14);
+  --control: rgba(148, 163, 184, 0.24);
+  --accent: #10b981;
+  --accent-hover: #34d399;
+  --accent-ink: #051b14;
+  --tint: rgba(16, 185, 129, 0.14);
+  --nav: #06080b;
+  --nav-hover: rgba(255, 255, 255, 0.08);
+  --nav-border: rgba(148, 163, 184, 0.14);
+  --nav-text: #cbd5e1;
+  --lime: #34d399;
+  --lime-hover: #6ee7b7;
+  --focus: #34d399;
+}

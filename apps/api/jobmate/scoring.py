@@ -6,7 +6,8 @@ import hashlib
 import math
 import re
 
-from .locations import geography_match
+from .locations import countries_of, geography_match, location_key
+from .resume import estimate_experience_months
 from .roles import matching_targets
 
 ALGORITHM = "match-v3:hashed-token-bigrams-1024-v1"
@@ -14,14 +15,50 @@ WEIGHTS = {"embedding": 25, "skills": 25, "title": 15, "experience": 15,
            "location": 15, "salary": 5}
 WORD = re.compile(r"[a-z0-9]+(?:[+#]+)?", re.I)
 STOP = set("a an and are as at be for from in is it of on or that the to with you your".split())
-SKILLS = ("Ansible", "AWS", "Azure", "Bash", "CloudFormation", "CloudWatch", "Docker",
-          "ECS", "EKS", "Git", "GitHub Actions", "Golang", "Grafana", "Helm", "Java",
-          "Jenkins", "Kubernetes", "Linux", "MySQL", "PostgreSQL", "Prometheus", "Python",
-          "Redis", "SonarQube", "Terraform", "Trivy", "Windows Server")
+SKILLS = (
+    "ALB", "Ansible", "ArgoCD", "AWS", "Azure", "Bash", "Bitbucket", "CI/CD",
+    "CloudFormation", "CloudFront", "CloudWatch", "Datadog", "Docker", "EC2",
+    "ECS", "EKS", "FastAPI", "Fargate", "GCP", "Git", "GitHub Actions",
+    "Golang", "Grafana", "Helm", "IAM", "Istio", "Java", "Jenkins", "Kafka",
+    "Kubernetes", "Linux", "Loki", "Microservices", "MySQL", "Nginx", "Node.js",
+    "OpenTelemetry", "PostgreSQL", "Prometheus", "Python", "RDS", "React",
+    "Redis", "REST API", "Route 53", "S3", "Secrets Manager", "Snowflake",
+    "SonarQube", "SQL", "Terraform", "Trivy", "TypeScript", "Vault", "VPC",
+    "Windows Server",
+)
 ALIASES = {
-    "amazon web services": "aws", "k8s": "kubernetes", "postgres": "postgresql",
-    "go language": "golang", "site reliability engineer": "sre", "india remote": "india",
-    "remote india": "india", "united states": "usa",
+    "amazon web services": "aws",
+    "aws iam": "iam",
+    "amazon rds": "rds",
+    "amazon cloudwatch": "cloudwatch",
+    "application load balancer": "alb",
+    "aws secrets manager": "secrets manager",
+    "amazon route 53": "route 53",
+    "amazon s3": "s3",
+    "aws ec2": "ec2",
+    "amazon ecs": "ecs",
+    "amazon eks": "eks",
+    "amazon cloudfront": "cloudfront",
+    "aws fargate": "fargate",
+    "amazon vpc": "vpc",
+    "amazon dynamodb": "dynamodb",
+    "amazon aurora": "aurora",
+    "aws codepipeline": "codepipeline",
+    "aws codebuild": "codebuild",
+    "aws codecommit": "codecommit",
+    "amazon ecr": "ecr",
+    "google cloud": "gcp",
+    "k8s": "kubernetes",
+    "postgres": "postgresql",
+    "go language": "golang",
+    "cicd": "ci cd",
+    "ci/cd": "ci cd",
+    "ecs fargate": "fargate",
+    "aws lambda": "lambda",
+    "site reliability engineer": "sre",
+    "india remote": "india",
+    "remote india": "india",
+    "united states": "usa",
 }
 LEVELS = {"intern": 0, "junior": 1, "associate": 1, "mid": 2,
           "senior": 3, "staff": 4, "principal": 5, "lead": 4}
@@ -91,7 +128,13 @@ def skill_component(profile, description):
     missing = sorted(recognized - approved.keys())
     evidence = {"matched_approved": [approved[key] for key in matched],
                 "mentioned_without_approval": [catalog[key] for key in missing]}
-    return component("skills", len(matched) / len(recognized) if recognized else None, evidence)
+    if not recognized:
+        val = None
+    elif len(recognized) == 1:
+        val = 0.75 if matched else 0.0
+    else:
+        val = len(matched) / len(recognized)
+    return component("skills", val, evidence)
 
 
 def title_component(title, preferences):
@@ -117,15 +160,47 @@ def title_component(title, preferences):
                                         "matched_roles": matched_roles})
 
 
+def _infer_workplace(workplace, offered, description):
+    if workplace:
+        return workplace
+    for value in offered:
+        toks = set(tokens(value))
+        if "remote" in toks:
+            return "remote"
+        if "hybrid" in toks:
+            return "hybrid"
+        if "onsite" in toks or "on site" in value.casefold():
+            return "onsite"
+    desc = description or ""
+    if re.search(
+        r"\bwork(?:ing)?\s*(?:mode|type|model|arrangement)\s*[:\-]\s*hybrid\b"
+        r"|\bhybrid\s+(?:work(?:ing)?\s*(?:model|environment|arrangement)|work\b|mode\b|role\b|schedule\b|setup\b|position\b)"
+        r"|\bwork\s+in\s+a\s+hybrid\b",
+        desc,
+        re.I,
+    ):
+        return "hybrid"
+    if re.search(r"\b(?:fully\s+remote|remote[-\s]?first|100%\s+remote|work\s+from\s+home)\b", desc, re.I):
+        return "remote"
+    if re.search(r"\b(?:work\s*(?:mode|type|model|arrangement)\s*[:\-]\s*on[- ]?site|100%\s+on[- ]?site|on[- ]?site\s+only)\b", desc, re.I):
+        return "onsite"
+    return None
+
+
 def location_component(job, preferences):
     offered = job["locations"]
-    workplace = job["workplace"]
+    workplace = _infer_workplace(job.get("workplace"), offered, job.get("description", ""))
     wanted = preferences.get("locations", [])
     modes = preferences.get("work_modes", [])
-    if not workplace and any("remote" in tokens(value) for value in offered):
-        workplace = "remote"
+    allowed_countries = {c for loc in wanted for c in countries_of(location_key(loc))}
+    for auth in (preferences.get("work_authorization") or []):
+        if auth.get("status") == "authorized" and auth.get("country"):
+            c_map = {"IN": "india", "US": "united states", "UK": "united kingdom", "GB": "united kingdom", "DE": "germany", "SE": "sweden", "ES": "spain", "IE": "ireland", "CA": "canada", "AU": "australia", "SG": "singapore"}
+            mapped = c_map.get(str(auth["country"]).upper())
+            if mapped:
+                allowed_countries.add(mapped)
     mode_check = workplace in modes if modes and workplace else None
-    geographic_check = geography_match(offered, wanted, workplace)
+    geographic_check = geography_match(offered, wanted, workplace, allowed_countries=allowed_countries)
     checks = [value for value in (mode_check, geographic_check) if value is not None]
     incomplete = bool(modes and mode_check is None or wanted and geographic_check is None)
     score = 0. if False in checks else 1. if checks and not incomplete else None
@@ -134,13 +209,24 @@ def location_component(job, preferences):
     priorities = preferences.get("location_priorities", [])
     if priorities:
         outcomes = []
+        matched_office_ranks: list[tuple[int, dict]] = []
         for rank, pair in enumerate(priorities, 1):
-            geo = geography_match(offered, [pair["location"]], workplace)
+            geo = geography_match(offered, [pair["location"]], workplace, allowed_countries=allowed_countries)
             mode = workplace == pair["mode"] if workplace else None
             if geo is True and mode is True:
+                weighted = max(0.75, 1.0 - 0.05 * (rank - 1))
                 evidence.update(priority=rank, preferred_pair=pair, geography_matched=True, mode_matched=True)
-                return component("location", 1., evidence)
+                return component("location", weighted, evidence)
+            if geo is True and workplace is None and pair["mode"] in {"hybrid", "onsite"}:
+                matched_office_ranks.append((rank, pair))
             outcomes.append(False if False in (geo, mode) else None)
+        # If city matches and BOTH hybrid and onsite are allowed for that city, an unspecified
+        # workplace tag is safely office-compatible rather than leaving location unverified.
+        if len({p["mode"] for _, p in matched_office_ranks}) >= 2:
+            rank, pair = matched_office_ranks[-1]
+            weighted = max(0.75, 1.0 - 0.05 * (rank - 1))
+            evidence.update(priority=rank, preferred_pair=pair, geography_matched=True, mode_matched=True, inferred_office=True)
+            return component("location", weighted, evidence)
         score = None if None in outcomes else 0.
         evidence.update(priority=None, geography_matched=None, mode_matched=None)
     return component("location", score, evidence)
@@ -152,6 +238,10 @@ def experience_component(profile, description):
         if fact["kind"] in {"experience_years", "experience"}:
             if match := VERIFIED_YEARS.fullmatch(fact["value"].strip()):
                 confirmed.append(Decimal(match[1]))
+    if not confirmed:
+        estimated_months = estimate_experience_months(profile)
+        if estimated_months > 0:
+            confirmed.append(Decimal(str(round(estimated_months / 12, 1))))
     candidates = {Decimal(match[1]) for match in POSTING_YEARS.finditer(description)}
     have = confirmed[0] if len(set(confirmed)) == 1 else None
     required = next(iter(candidates)) if len(candidates) == 1 else None
@@ -184,9 +274,12 @@ def score_job(profile, preferences, job):
     # Only approved, non-contact facts enter the local encoder.
     profile_text = " ".join(fact["value"] for fact in profile if fact["kind"] in {"skill", "experience", "education"})
     job_text = job["title"] + " " + job["description"]
+    raw_cos = cosine(vector(profile_text), vector(job_text))
+    emb_val = None if raw_cos is None else min(1.0, raw_cos / 0.22)
     components = {
-        "embedding": component("embedding", cosine(vector(profile_text), vector(job_text)),
-                               {"encoder": "hashed-token-bigrams-1024-v1"}),
+        "embedding": component("embedding", emb_val,
+                               {"encoder": "hashed-token-bigrams-1024-v1",
+                                "raw_cosine": None if raw_cos is None else round(raw_cos, 4)}),
         "skills": skill_component(profile, job_text),
         "title": title_component(job["title"], preferences),
         "experience": experience_component(profile, job["description"]),

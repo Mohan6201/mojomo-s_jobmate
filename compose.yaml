@@ -11,9 +11,11 @@ x-api: &api
     PGUSER: jobmate
     PGPASSWORD: ${JOBMATE_DB_PASSWORD:?Set JOBMATE_DB_PASSWORD in .env}
     JOBMATE_ORIGIN: ${JOBMATE_ORIGIN:-http://127.0.0.1:${JOBMATE_API_PORT:-18080}}
+    XDG_CACHE_HOME: /tmp
+    HOME: /tmp
   read_only: true
   tmpfs:
-    - /tmp:size=32m
+    - /tmp:size=128m
   cap_drop:
     - ALL
   security_opt:

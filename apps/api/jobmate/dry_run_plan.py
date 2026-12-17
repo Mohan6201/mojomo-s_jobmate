@@ -6,13 +6,73 @@ from .routing import ATS_HOSTS, allowed_destination
 
 MAX_FIELDS = 60
 PROFILE_LABELS = {
-    "full name": "name", "name": "name", "email": "email", "email address": "email",
-    "e-mail": "email", "phone": "phone", "phone number": "phone", "telephone": "phone",
+    "full name": "name", "name": "name", "first name": "first_name", "given name": "first_name",
+    "preferred name": "first_name", "preferred first name": "first_name", "preferred full name": "name",
+    "last name": "last_name", "family name": "last_name", "surname": "last_name",
+    "email": "email", "email address": "email", "e-mail": "email",
+    "phone": "phone", "phone number": "phone", "telephone": "phone",
+    "linkedin": "linkedin", "linkedin profile": "linkedin", "linkedin url": "linkedin",
+    "github": "github", "github profile": "github", "github url": "github",
+    "website": "website", "portfolio": "website", "personal website": "website",
+    "location": "current_location", "current location": "current_location",
+    "location (city)": "city", "city": "city", "current city": "city",
+    "country": "country", "current country": "country", "current country of residence": "country",
+    "country of residence": "country", "location (country)": "country",
+    "current title": "headline", "current role": "headline", "headline": "headline", "current headline": "headline",
+    "current company": "current_company", "current company (if applicable)": "current_company",
+    "current employer": "current_company", "company": "current_company",
 }
-TOTAL_EXPERIENCE_LABELS = {"total experience years", "total experience in years", "total years of experience"}
+TOTAL_EXPERIENCE_LABELS = {
+    "total experience years",
+    "total experience in years",
+    "total years of experience",
+    "total years of professional work experience",
+    "years of professional work experience",
+    "years of professional experience",
+    "years of work experience",
+}
+SENSITIVE_LABELS = (
+    "gender", "race", "ethnicity", "veteran", "disability", "pronoun", "hispanic", "lgbtq",
+    "accommodat", "accessible", "inclusive interview", "equal opportunity", "eeo", "self-identify",
+)
 DECIMAL_TEXT = re.compile(r"[+-]?\d{1,4}(?:\.\d{1,6})?")
 REVIEW_ONLY = {"hidden", "password", "submit", "button", "reset", "image", "file",
                "checkbox", "radio", "select", "textarea"}
+
+SECTION_ORDER = ("contact", "resume", "links", "experience", "logistics", "screening", "eeo")
+
+
+def classify_field_section(label: str, kind: str, source: str | None = None) -> str:
+    low = (label or "").casefold()
+    if source == "handoff_required" or any(term in low for term in SENSITIVE_LABELS):
+        return "eeo"
+    if kind == "file" or any(w in low for w in ("resume", "résumé", "cv", "cover letter", "transcript", "portfolio")):
+        return "resume"
+    if any(w in low for w in ("linkedin", "github", "website", "portfolio", "url")):
+        return "links"
+    if any(w in low for w in ("first name", "last name", "full name", "name", "email", "phone", "city", "country", "location")):
+        return "contact"
+    if any(w in low for w in ("experience", "years", "headline", "current title", "current role")):
+        return "experience"
+    if any(w in low for w in ("sponsor", "authoriz", "visa", "notice", "salary", "compensation", "relocat", "hear about", "career goal")):
+        return "logistics"
+    return "screening"
+
+
+def match_option(options: list[str] | None, target_text: str | None) -> str | None:
+    if not options or not target_text:
+        return None
+    clean_opts = [str(o).strip() for o in options if str(o or "").strip() and str(o).strip().lower() not in {"select...", "choose...", "-- select --", "please select"}]
+    if not clean_opts:
+        return None
+    target_low = target_text.strip().casefold()
+    for opt in clean_opts:
+        if opt.casefold() == target_low:
+            return opt
+    for opt in clean_opts:
+        if target_low in opt.casefold() or opt.casefold() in target_low:
+            return opt
+    return None
 
 
 def inspection_target(ats, destination):
@@ -77,8 +137,10 @@ def experience_proposal(exact_text, field):
     return format(proposal, "f"), {"rule": "rounded_down_to_field_step", "exact_years": exact_text}
 
 
-def propose(fields, facts, preferences=None):
+def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, uploaded_resume=None):
     prefs = preferences or {}
+    det = details or {}
+    resume_meta = uploaded_resume or {}
     answer_fields = {
         "how did you hear about this job": "discovery_answer",
         "how did you hear about this position": "discovery_answer",
@@ -89,25 +151,212 @@ def propose(fields, facts, preferences=None):
         observed = {fact["value"] for fact in facts if fact["kind"] == kind}
         if len(observed) == 1:
             values[kind] = next(iter(observed))
+    if not values.get("name") and det.get("full_name"):
+        values["name"] = det["full_name"]
+    if not values.get("email") and det.get("email"):
+        values["email"] = det["email"]
+    if not values.get("phone") and det.get("phone_number"):
+        values["phone"] = f"{det.get('phone_country_code', '')} {det['phone_number']}".strip()
+    if det.get("location"):
+        values["current_location"] = det["location"]
+    else:
+        pref_locs = [
+            loc.strip()
+            for loc in (prefs.get("locations") or [])
+            if isinstance(loc, str) and loc.strip() and loc.strip().casefold() != "remote"
+        ]
+        if pref_locs:
+            values["current_location"] = pref_locs[0]
+
+    loc_raw = values.get("current_location") or ""
+    if "," in loc_raw:
+        parts = [p.strip() for p in loc_raw.split(",") if p.strip()]
+        if parts:
+            values["city"] = parts[0]
+        if len(parts) >= 2:
+            values["country"] = parts[-1]
+    elif loc_raw:
+        values["city"] = loc_raw
+    if not values.get("country") and (prefs.get("nationality") or "").strip():
+        values["country"] = prefs["nationality"].strip()
+
+    if det.get("headline") or det.get("current_role_title"):
+        values["headline"] = det.get("headline") or det.get("current_role_title")
+    if det.get("current_company"):
+        values["current_company"] = det["current_company"]
+    if not values.get("experience_years") and det.get("experience_years") is not None:
+        exp_val = det["experience_years"]
+        months = det.get("experience_months") or 0
+        values["experience_years"] = f"{exp_val}.{months}" if months else str(exp_val)
+
+    if "name" in values:
+        parts = values["name"].split()
+        if len(parts) >= 2:
+            values["first_name"] = parts[0]
+            values["last_name"] = " ".join(parts[1:])
+    links = [fact["value"] for fact in facts if fact["kind"] == "link"]
+    for url in (det.get("linkedin_url"), det.get("github_url"), det.get("portfolio_url")):
+        if url and url not in links:
+            links.append(url)
+    linkedin_links = [link for link in links if "linkedin.com" in link.casefold()]
+    github_links = [link for link in links if "github.com" in link.casefold()]
+    other_links = [link for link in links if link not in linkedin_links and link not in github_links]
+    if len(linkedin_links) == 1:
+        values["linkedin"] = linkedin_links[0]
+    if len(github_links) == 1:
+        values["github"] = github_links[0]
+    if len(other_links) == 1:
+        values["website"] = other_links[0]
+
     result = []
+    unmatched_open_questions = []
     for index, field in enumerate(fields[:MAX_FIELDS], start=1):
         label = field["label"].strip().rstrip("*:").strip()
-        kind = PROFILE_LABELS.get(label.casefold())
+        lower = label.casefold()
+        options = list(field.get("options") or [])
+        if any(term in lower for term in SENSITIVE_LABELS):
+            result.append({
+                "id": str(index),
+                "label": label or "Demographic question",
+                "type": field["type"],
+                "required": field["required"],
+                "section": "eeo",
+                **({"options": options[:40]} if options else {}),
+                "source": "handoff_required",
+                "proposal": None,
+            })
+            continue
+
+        if field["type"] == "file":
+            is_resume_upload = any(w in lower for w in ("resume", "résumé", "cv"))
+            attachment_name = resume_meta.get("filename") if is_resume_upload else None
+            attachment_ready = bool(is_resume_upload and resume_meta.get("has_file"))
+            result.append({
+                "id": str(index),
+                "label": label or "File attachment",
+                "type": "file",
+                "required": field["required"],
+                "section": "resume",
+                "source": "uploaded_resume" if is_resume_upload and attachment_name else None,
+                "proposal": None,
+                **({"attachment_filename": attachment_name, "attachment_ready": attachment_ready} if is_resume_upload and attachment_name else {}),
+            })
+            continue
+
+        kind = PROFILE_LABELS.get(lower)
+        if not kind:
+            if "location" in lower and "city" in lower:
+                kind = "city"
+            elif "country of residence" in lower or lower == "country":
+                kind = "country"
+            elif lower.startswith("name as per") or lower == "legal name":
+                kind = "name"
         proposed = values.get(kind) if kind and field["type"] not in REVIEW_ONLY else None
+        if proposed is None and kind and field["type"] in {"select", "radio"} and options:
+            proposed = match_option(options, values.get(kind))
+        source_kind = (
+            "name" if kind in {"first_name", "last_name"}
+            else "link" if kind in {"linkedin", "github", "website"}
+            else "profile_details" if kind in {"current_location", "city", "country", "headline", "current_company"}
+            else kind
+        )
         adjustment = None
-        label_words = " ".join(re.findall(r"[a-z]+", label.casefold()))
-        answer_key = answer_fields.get(label.casefold().rstrip("?"))
+        label_words = " ".join(re.findall(r"[a-z]+", lower))
+        answer_key = answer_fields.get(lower.rstrip("?"))
+
         if prefs.get("reuse_answers") and answer_key and field["type"] in {"text", "textarea"}:
             proposed = prefs.get(answer_key, "").strip() or None
-            kind = "saved_preference"
-        if field["type"] == "number" and label_words in TOTAL_EXPERIENCE_LABELS:
-            kind = "experience_years"
-            proposed, adjustment = experience_proposal(values.get(kind), field)
-        result.append({"id": str(index), "label": label or "Unlabeled field",
-                       "type": field["type"], "required": field["required"],
-                       "source": kind if proposed is not None else None, "proposal": proposed,
-                       **({"adjustment": adjustment} if adjustment else {})})
+            source_kind = "saved_preference"
+        elif proposed is None and prefs.get("notice_days") is not None and "notice" in lower and field["type"] in {"text", "number", "select"}:
+            val_str = str(prefs["notice_days"])
+            proposed = match_option(options, val_str) if field["type"] == "select" and options else val_str
+            source_kind = "saved_preference"
+        elif proposed is None and "salary" in lower and prefs.get("expected_salary") and field["type"] in {"text", "number"}:
+            sal = prefs["expected_salary"]
+            proposed = str(sal["amount"]) if field["type"] == "number" else f"{sal['amount']} {sal.get('currency', '')}/{sal.get('period', 'year')}".strip()
+            source_kind = "saved_preference"
+        elif (field["type"] == "number" and label_words in TOTAL_EXPERIENCE_LABELS) or (
+            field["type"] in {"number", "text"}
+            and any(phrase in label_words for phrase in ("total years of professional work experience", "years of professional work experience", "total years of experience"))
+        ):
+            source_kind = "experience_years"
+            proposed, adjustment = experience_proposal(values.get("experience_years"), field)
+        elif proposed is None and field["type"] in {"select", "radio"} and options:
+            auth_list = prefs.get("work_authorization_details") or []
+            if any(w in lower for w in ("authorized to work", "legally authorized", "eligible to work")):
+                for auth in auth_list:
+                    c_low = (auth.get("country") or "").casefold()
+                    if (c_low in {"in", "india"} and ("india" in lower or "country" not in lower)) or (c_low in {"us", "usa"} and ("united states" in lower or "u.s" in lower)):
+                        if auth.get("authorized") in {"yes", "no"}:
+                            proposed = match_option(options, auth["authorized"])
+                            source_kind = "saved_preference"
+                            break
+            elif "sponsor" in lower and "visa" in lower:
+                for auth in auth_list:
+                    if auth.get("sponsorship_now") in {"yes", "no"}:
+                        proposed = match_option(options, auth["sponsorship_now"])
+                        source_kind = "saved_preference"
+                        break
+            elif "relocat" in lower and prefs.get("open_to_relocate") in {True, False}:
+                proposed = match_option(options, "yes" if prefs["open_to_relocate"] else "no")
+                source_kind = "saved_preference"
+
+        resolved_source = source_kind if proposed is not None else None
+        entry = {
+            "id": str(index),
+            "label": label or "Unlabeled field",
+            "type": field["type"],
+            "required": field["required"],
+            "section": classify_field_section(label, field["type"], resolved_source),
+            **({"options": options[:40]} if options else {}),
+            "source": resolved_source,
+            "proposal": proposed,
+            **({"adjustment": adjustment} if adjustment else {}),
+        }
+        if proposed is None and field["type"] in {"text", "textarea"} and not field.get("required") is False:
+            if any(w in lower for w in ("why ", "describe", "tell us", "summary", "cover letter", "experience with")):
+                unmatched_open_questions.append(entry)
+        result.append(entry)
+
+    if ai_helper and unmatched_open_questions:
+        try:
+            suggestions = ai_helper(unmatched_open_questions[:5])
+            if isinstance(suggestions, dict):
+                for entry in result:
+                    val = suggestions.get(entry["id"])
+                    if isinstance(val, str) and val.strip():
+                        entry["proposal"] = val.strip()[:1200]
+                        entry["source"] = "ai_copilot"
+        except Exception:
+            pass
+
     return result
+
+
+def is_autopilot_eligible(fields, answers) -> tuple[bool, str]:
+    if not fields:
+        return False, "No inspectable form fields discovered"
+    resolved_count = 0
+    for field in fields:
+        if field.get("source") == "handoff_required":
+            return False, f"Sensitive question requires manual review: {field.get('label')}"
+        if field.get("source") == "ai_copilot" and field.get("required"):
+            return False, f"AI-drafted answer requires review: {field.get('label')}"
+        val = (answers or {}).get(field["id"])
+        if val:
+            resolved_count += 1
+        elif field.get("required") and field.get("type") == "file":
+            if field.get("source") == "uploaded_resume" and field.get("attachment_ready"):
+                resolved_count += 1
+            else:
+                return False, f"Required file upload/auth requires employer-site handoff"
+        elif field.get("required") and field.get("type") not in {"file", "password", "hidden"}:
+            return False, f"Required field missing verified fact: {field.get('label')}"
+        elif field.get("required") and field.get("type") == "password":
+            return False, f"Required {field.get('type')} upload/auth requires employer-site handoff"
+    if resolved_count == 0:
+        return False, "No form fields matched verified facts"
+    return True, f"Autopilot verified {resolved_count} field(s) with zero unverified guesses"
 
 
 def reviewed_answers(fields, initial_answers, updates, approved):
@@ -122,3 +371,217 @@ def reviewed_answers(fields, initial_answers, updates, approved):
                         if field["type"] not in {"file", "password", "hidden"}):
         raise ValueError("Review every required field or reject the draft")
     return answers
+
+
+PIPELINE_STAGES: tuple[tuple[str, str, int], ...] = (
+    ("queued", "Queued", 15),
+    ("tailoring", "Tailored", 30),
+    ("inspecting_form", "Inspected", 45),
+    ("form_filling", "Auto-Filled", 60),
+    ("needs_approval", "Preview", 70),
+    ("approved", "Approved", 85),
+    ("applied", "Applied", 100),
+)
+
+
+def compute_run_progress(
+    *,
+    state: str,
+    audit: list[dict] | None = None,
+    fields: list[dict] | None = None,
+    answers: dict | None = None,
+    tracked_state: str | None = None,
+    receipt_ref: str | None = None,
+) -> dict:
+    """Compute transparent pipeline work % and ATS form completion % for one application."""
+    audit_events = [str(e.get("event") or "") for e in (audit or []) if isinstance(e, dict)]
+    seen_events = set(audit_events)
+    field_list = list(fields or [])
+    ans_map = dict(answers or {})
+
+    non_editable = {"file", "password", "hidden", "submit", "button", "reset", "image"}
+    fillable = [f for f in field_list if f.get("type") not in non_editable and f.get("source") != "handoff_required"]
+    fillable_answered = sum(1 for f in fillable if str(ans_map.get(f.get("id")) or "").strip())
+    fillable_total = len(fillable)
+    form_pct = round(100 * fillable_answered / fillable_total) if fillable_total else (100 if state in {"approved"} else 0)
+
+    req_fields = [f for f in field_list if f.get("required") and f.get("source") != "handoff_required" and f.get("type") not in {"password", "hidden"}]
+    req_ready = 0
+    for f in req_fields:
+        if f.get("type") == "file":
+            if f.get("source") == "uploaded_resume" and f.get("attachment_ready"):
+                req_ready += 1
+        elif str(ans_map.get(f.get("id")) or "").strip():
+            req_ready += 1
+    req_total = len(req_fields)
+    required_pct = round(100 * req_ready / req_total) if req_total else form_pct
+
+    is_submitted = bool(receipt_ref) or tracked_state in {"applied", "replied", "interview", "offer"}
+    if is_submitted:
+        progress_pct = 100
+        active_idx = 6
+        stage_label = "Submitted & receipt verified"
+    elif state == "approved":
+        progress_pct = 85
+        active_idx = 5
+        stage_label = "Approved · ready for Chrome Companion submit"
+    elif state == "needs_approval":
+        progress_pct = 65 + round(0.10 * required_pct)
+        active_idx = 4
+        stage_label = f"Preview ready ({req_ready}/{req_total} required fields ready)"
+    elif state == "inspecting":
+        if "rendering_preview" in seen_events:
+            progress_pct, active_idx, stage_label = 58, 3, "Rendering visual preview screenshots"
+        elif "form_filling" in seen_events:
+            progress_pct, active_idx, stage_label = 48, 3, "Auto-filling ATS fields & AI screening drafts"
+        elif "inspecting_form" in seen_events:
+            progress_pct, active_idx, stage_label = 38, 2, "Inspecting employer ATS form schema"
+        elif "tailoring" in seen_events:
+            progress_pct, active_idx, stage_label = 28, 1, "Tailoring verified skills & bullets"
+        else:
+            progress_pct, active_idx, stage_label = 20, 1, "Worker claimed application for processing"
+    elif state == "queued":
+        progress_pct = 15
+        active_idx = 0
+        stage_label = "Queued for background worker"
+    elif state == "rejected":
+        progress_pct = 70 if field_list else 20
+        active_idx = 4 if field_list else 0
+        stage_label = "Rejected by reviewer"
+    else:  # failed
+        progress_pct = 45 if field_list else 15
+        active_idx = 2 if field_list else 0
+        stage_label = "Inspection failed — retry available"
+
+    stages = []
+    for idx, (sid, slabel, spct) in enumerate(PIPELINE_STAGES):
+        if is_submitted or idx < active_idx or (state == "approved" and idx <= 5):
+            st = "done"
+        elif idx == active_idx:
+            st = "failed" if state in {"failed", "rejected"} else "active"
+        else:
+            st = "pending"
+        stages.append({"id": sid, "label": slabel, "pct": spct, "status": st})
+
+    return {
+        "progress_pct": progress_pct,
+        "form_pct": form_pct,
+        "required_pct": required_pct,
+        "fillable_answered": fillable_answered,
+        "fillable_total": fillable_total,
+        "required_ready": req_ready,
+        "required_total": req_total,
+        "current_stage": stage_label,
+        "is_submitted": is_submitted,
+        "stages": stages,
+    }
+
+
+def validate_run_preferences(
+    *,
+    job: dict,
+    scored: dict,
+    prefs: dict,
+    usage_today: int = 0,
+    daily_cap: int = 5,
+    enforce_cap: bool = True,
+) -> dict:
+    """Validate every job strictly against user target roles, location priorities, mode, threshold, and auth."""
+    comps = (scored or {}).get("components") or {}
+    title_ev = ((comps.get("title") or {}).get("evidence")) or {}
+    loc_comp = comps.get("location") or {}
+    loc_ev = loc_comp.get("evidence") or {}
+    blockers = list((scored or {}).get("blockers") or [])
+    score = (scored or {}).get("score")
+    coverage = int((scored or {}).get("coverage") or 0)
+    threshold = int((prefs or {}).get("min_match_score") or 70)
+    cov_floor = int((prefs or {}).get("min_route_coverage") or 60)
+    target_roles = list((prefs or {}).get("target_roles") or [])
+    matched_roles = list(title_ev.get("matched_roles") or [])
+    ats_enabled = bool(((prefs or {}).get("channels") or {}).get("employer_ats", {}).get("enabled"))
+    blocked_employers = {str(x).strip().casefold() for x in ((prefs or {}).get("blocked_employers") or [])}
+    company = str((job or {}).get("company") or "").strip()
+
+    checks = []
+
+    # 1. Target role fit
+    if target_roles:
+        role_ok = bool(matched_roles)
+        checks.append({
+            "key": "role_fit",
+            "label": "Target Role",
+            "passed": role_ok,
+            "detail": (
+                f"Matched {', '.join(matched_roles[:2])}"
+                if role_ok
+                else f"Title '{(job or {}).get('title', '')}' does not match target roles"
+            ),
+        })
+
+    # 2. Location & Work Mode Priority
+    geo_ok = loc_ev.get("geography_matched") is True
+    mode_ok = loc_ev.get("mode_matched") is True
+    loc_conflict = "location_or_work_mode_conflict" in blockers or loc_comp.get("value") == 0
+    pref_pair = loc_ev.get("preferred_pair")
+    rank = loc_ev.get("priority")
+    loc_passed = bool(not loc_conflict and geo_ok and mode_ok)
+    if loc_passed and pref_pair:
+        loc_detail = f"Pref #{rank}: {pref_pair.get('location')} ({pref_pair.get('mode')})"
+    elif loc_passed:
+        loc_detail = f"Matched {loc_ev.get('locations') or ['location']} ({loc_ev.get('workplace') or 'mode'})"
+    else:
+        offered = ", ".join(loc_ev.get("locations") or (job or {}).get("locations") or ["Unspecified"])
+        wp = loc_ev.get("workplace") or (job or {}).get("workplace") or "unspecified mode"
+        loc_detail = f"Blocked: {offered} ({wp}) outside preferred Chennai/Bengaluru-Hybrid/Remote rules"
+    checks.append({
+        "key": "location_mode",
+        "label": "Location & Mode",
+        "passed": loc_passed,
+        "detail": loc_detail,
+    })
+
+    # 3. Match Score & Coverage
+    score_ok = score is not None and int(score) >= threshold and coverage >= cov_floor
+    checks.append({
+        "key": "match_threshold",
+        "label": "Score & Coverage",
+        "passed": score_ok,
+        "detail": f"Score {score or 0}% (min {threshold}%) · Coverage {coverage}% (min {cov_floor}%)",
+    })
+
+    # 4. Work Authorization & Excluded Employer
+    non_loc_blockers = [b for b in blockers if b != "location_or_work_mode_conflict"]
+    employer_ok = company.casefold() not in blocked_employers
+    auth_ok = employer_ok and not non_loc_blockers
+    checks.append({
+        "key": "auth_blockers",
+        "label": "Eligibility & Blockers",
+        "passed": auth_ok,
+        "detail": (
+            "No eligibility or employer exclusions"
+            if auth_ok
+            else f"Blocked: {', '.join(non_loc_blockers) or 'Excluded employer'}"
+        ),
+    })
+
+    # 5. ATS Channel & Daily Cap
+    cap_ok = ats_enabled and (not enforce_cap or usage_today < daily_cap)
+    checks.append({
+        "key": "ats_channel",
+        "label": "ATS Channel & Cap",
+        "passed": cap_ok,
+        "detail": (
+            f"Enabled · {usage_today}/{daily_cap} today"
+            if ats_enabled
+            else "Employer ATS channel disabled"
+        ),
+    })
+
+    failed = [c for c in checks if not c["passed"]]
+    passed = len(failed) == 0
+    summary = (
+        "All preference checks passed"
+        if passed
+        else " · ".join(c["detail"] for c in failed[:2])
+    )
+    return {"passed": passed, "summary": summary, "checks": checks}

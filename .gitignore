@@ -3,3 +3,9 @@ node_modules/
 *.zip
 data/
 
+__pycache__/
+*.py[cod]
+.next/
+apps/web/out/
+apps/extension/dist/
+*.log

@@ -9,6 +9,7 @@ from .db import connect
 
 COOKIE = "jobmate_session"
 SESSION_SECONDS = 12 * 60 * 60
+TOKEN_PREFIX = "jm_pat_"
 
 
 def session_digest(token: str) -> bytes:
@@ -53,15 +54,56 @@ def public_origin() -> str:
 
 
 def require_same_origin(request: Request):
+    # Scoped Bearer API tokens bypass browser-Origin restrictions intentionally
+    # because Chrome extension background workers / webhooks authenticate by secret token.
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.startswith(f"Bearer {TOKEN_PREFIX}"):
+        return
     if request.headers.get("origin") != public_origin():
         raise HTTPException(403, "Origin does not match this Jobmate instance")
 
 
+def _bearer_owner(db, request: Request, required_scope: str | None = None) -> int | None:
+    auth_header = request.headers.get("authorization", "")
+    if not auth_header.startswith(f"Bearer {TOKEN_PREFIX}"):
+        return None
+    raw_token = auth_header[7:].strip()
+    if len(raw_token) < 20 or len(raw_token) > 128:
+        raise HTTPException(401, "Invalid API token")
+    row = db.execute(
+        """SELECT id, owner_id, scopes, expires_at, revoked_at
+           FROM api_tokens
+           WHERE token_digest = %s""",
+        (session_digest(raw_token),),
+    ).fetchone()
+    if not row or row["revoked_at"] is not None:
+        raise HTTPException(401, "API token is revoked or invalid")
+    db.execute(
+        """UPDATE api_tokens
+           SET last_used_at = now()
+           WHERE id = %s AND (expires_at IS NULL OR expires_at > now())""",
+        (row["id"],),
+    )
+    if row["expires_at"] is not None:
+        valid = db.execute(
+            "SELECT expires_at > now() AS ok FROM api_tokens WHERE id = %s",
+            (row["id"],),
+        ).fetchone()
+        if not valid or not valid["ok"]:
+            raise HTTPException(401, "API token has expired")
+    if required_scope and required_scope not in (row["scopes"] or []) and "*" not in (row["scopes"] or []):
+        raise HTTPException(403, f"API token lacks scope '{required_scope}'")
+    return row["owner_id"]
+
+
 def require_owner(request: Request) -> int:
-    token = request.cookies.get(COOKIE, "")
-    if len(token) != 43:
-        raise HTTPException(401, "Sign in required")
     with connect() as db:
+        bearer_owner = _bearer_owner(db, request)
+        if bearer_owner is not None:
+            return bearer_owner
+        token = request.cookies.get(COOKIE, "")
+        if len(token) != 43:
+            raise HTTPException(401, "Sign in required")
         row = db.execute(
             "SELECT owner_id FROM sessions WHERE token_digest = %s AND expires_at > now()",
             (session_digest(token),),
@@ -69,3 +111,23 @@ def require_owner(request: Request) -> int:
     if not row:
         raise HTTPException(401, "Sign in required")
     return row["owner_id"]
+
+
+def require_scope(scope: str):
+    def _dep(request: Request) -> int:
+        with connect() as db:
+            bearer_owner = _bearer_owner(db, request, required_scope=scope)
+            if bearer_owner is not None:
+                return bearer_owner
+            token = request.cookies.get(COOKIE, "")
+            if len(token) != 43:
+                raise HTTPException(401, "Sign in required")
+            row = db.execute(
+                "SELECT owner_id FROM sessions WHERE token_digest = %s AND expires_at > now()",
+                (session_digest(token),),
+            ).fetchone()
+        if not row:
+            raise HTTPException(401, "Sign in required")
+        return row["owner_id"]
+
+    return _dep
