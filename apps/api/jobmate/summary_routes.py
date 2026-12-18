@@ -7,6 +7,7 @@ from pydantic import StringConstraints
 from .auth import require_owner, require_same_origin
 from .db import connect
 from .dry_run_plan import compute_run_progress
+from .llm import resolve_llm_config
 from .matches import current_inputs
 from .models import StrictModel
 from .role_intelligence import infer_domain_profile
@@ -116,10 +117,11 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
                WHEN 'failed' THEN 4
                ELSE 5
            END, run.updated_at DESC
-           LIMIT 20""",
+           LIMIT 40""",
         (owner, owner),
     ).fetchall()
 
+    ready_to_submit_count = 0
     for run in pipeline_runs:
         prog = compute_run_progress(
             state=run["state"],
@@ -130,16 +132,23 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
             receipt_ref=run.get("receipt_ref"),
         )
         run.update(prog)
+        reason_txt = run.get("reason") or ""
+        stale_paused = run["state"] == "approved" and reason_txt.lower().startswith("autopilot paused")
+        run["stale_paused"] = stale_paused
+        run["clean_ready"] = run["state"] == "approved" and run.get("tracked_state") != "applied" and not stale_paused
+        if run["clean_ready"]:
+            ready_to_submit_count += 1
         run.pop("fields", None)
         run.pop("answers", None)
 
     feed = []
-    for run in pipeline_runs[:12]:
+    for run in pipeline_runs[:14]:
         for step in (run.get("audit") or [])[-6:]:
             at = step.get("at") or run["updated_at"]
             feed.append({
                 "id": f"dryrun-{run['id']}-{step.get('event')}-{at}",
                 "kind": "application_step",
+                "category": "application",
                 "event": step.get("event") or run["state"],
                 "title": f"{run['company']} — {run['title']}",
                 "detail": step.get("detail") or run.get("reason") or f"Dry run state: {run['state']}",
@@ -157,11 +166,30 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
         feed.append({
             "id": f"agent-{row['id']}",
             "kind": "agent",
+            "category": "application",
             "event": row["workflow_name"],
             "title": f"{row['company']} — {row['title']}".strip(" —") or row["workflow_name"],
             "detail": row["summary"],
             "status": row["status"],
             "at": row["at"],
+        })
+
+    for row in db.execute(
+        """SELECT id, provider, sender, subject, parsed_count, created_at
+           FROM job_alerts_inbox WHERE owner_id = %s
+           ORDER BY created_at DESC LIMIT 6""",
+        (owner,),
+    ).fetchall():
+        parsed = int(row.get("parsed_count") or 0)
+        feed.append({
+            "id": f"inbox-{row['id']}",
+            "kind": "inbox_alert",
+            "category": "inbox",
+            "event": "gmail_alert",
+            "title": row.get("subject") or "Job Alert Email",
+            "detail": f"{row.get('sender') or 'Gmail'} · {parsed} job(s) extracted ({row.get('provider') or 'gmail'})",
+            "status": "ok" if parsed > 0 else "needs_attention",
+            "at": row["created_at"],
         })
 
     for row in db.execute(
@@ -175,6 +203,7 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
         feed.append({
             "id": f"audit-{row['id']}",
             "kind": "system",
+            "category": "system",
             "event": row["event_type"],
             "title": row["event_type"].replace(".", " · "),
             "detail": det_str or f"Actor: {row['actor']}",
@@ -191,6 +220,7 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
         feed.append({
             "id": f"notif-{row['id']}",
             "kind": "alert",
+            "category": "inbox",
             "event": row["channel"],
             "title": f"{row['channel'].title()} alert",
             "detail": row["error_message"] or row["subject"] or row["status"],
@@ -207,6 +237,7 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
         feed.append({
             "id": f"board-{row['source']}-{row['board']}",
             "kind": "board_sync",
+            "category": "boards",
             "event": f"{row['source']}:{row['board']}",
             "title": f"Board sync · {row['board']} ({row['source']})",
             "detail": (
@@ -267,9 +298,10 @@ def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict
         "best_live_score": int(route_stats["best_score"]) if route_stats.get("best_score") is not None else None,
         "workers": workers,
         "dry_run_counts": counts_row,
+        "ready_to_submit_count": ready_to_submit_count,
         "pipeline_runs": pipeline_runs,
         "skipped_diagnostics": skipped_diagnostics,
-        "background_feed": feed[:25],
+        "background_feed": feed[:35],
     }
 
 
@@ -395,6 +427,62 @@ def read_summary(owner: Annotated[int, Depends(require_owner)]):
         summary["autopilot_live"] = _autopilot_live_snapshot(db, owner, inputs, prefs, summary["as_of"])
         brain = build_career_brain(db, owner)
         decisions = pending_decisions_for_owner(db, owner, brain=brain)
+        llm_cfg = resolve_llm_config(db, owner)
+        secret_rows = db.execute(
+            "SELECT provider, masked_hint, updated_at FROM owner_secrets WHERE owner_id = %s",
+            (owner,),
+        ).fetchall()
+        secret_map = {r["provider"]: r for r in secret_rows}
+        inbox_stats = db.execute(
+            """SELECT count(*)::int AS total,
+                      coalesce(sum(parsed_count), 0)::int AS parsed_jobs,
+                      count(*) FILTER (
+                          WHERE parsed_count = 0
+                            AND (sender ILIKE '%%naukri%%' OR subject ILIKE '%%career opportunity%%' OR subject ILIKE '%%nvite%%')
+                      )::int AS pending_naukri_zero,
+                      max(created_at) AS latest_at
+               FROM job_alerts_inbox WHERE owner_id = %s""",
+            (owner,),
+        ).fetchone() or {}
+        audit_latest = db.execute(
+            "SELECT max(updated_at) AS latest_at FROM linkedin_profile_audits WHERE owner_id = %s",
+            (owner,),
+        ).fetchone() or {}
+        doc_count = (db.execute(
+            "SELECT count(*)::int AS c FROM saved_documents WHERE owner_id = %s AND kind = 'resume'",
+            (owner,),
+        ).fetchone() or {}).get("c", 0)
+        draft_count = (db.execute(
+            "SELECT count(*)::int AS c FROM outreach_drafts WHERE owner_id = %s",
+            (owner,),
+        ).fetchone() or {}).get("c", 0)
+        ext_tokens = (db.execute(
+            "SELECT count(*)::int AS c FROM api_tokens WHERE owner_id = %s AND revoked_at IS NULL",
+            (owner,),
+        ).fetchone() or {}).get("c", 0)
+        llm_model = (llm_cfg or {}).get("model") or ""
+        summary["integrations_health"] = {
+            "llm": {
+                "configured": llm_cfg is not None,
+                "provider": (llm_cfg or {}).get("provider"),
+                "model": llm_model,
+                "quota_risk": llm_model in {"gemini-4-hydrogen", "gemini-4-carbon"},
+            },
+            "gmail": {
+                "configured": "gmail" in secret_map,
+                "hint": (secret_map.get("gmail") or {}).get("masked_hint") or "",
+                "inbox_total": int(inbox_stats.get("total") or 0),
+                "parsed_jobs": int(inbox_stats.get("parsed_jobs") or 0),
+                "pending_naukri_zero": int(inbox_stats.get("pending_naukri_zero") or 0),
+                "latest_at": inbox_stats.get("latest_at"),
+            },
+            "telegram": {"configured": "telegram" in secret_map},
+            "whatsapp": {"configured": "whatsapp" in secret_map},
+            "extension_connected": ext_tokens > 0,
+            "linkedin_audit_at": audit_latest.get("latest_at"),
+            "tailored_resume_count": int(doc_count),
+            "outreach_draft_count": int(draft_count),
+        }
 
     for job in summary["recent_listings"]:
         has_score = job.pop("has_score")

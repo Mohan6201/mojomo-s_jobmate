@@ -73,6 +73,10 @@ function formatTimeSafe(value) {
 
 export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) {
   const [feedMode, setFeedMode] = useState('profile');
+  const [runFilter, setRunFilter] = useState('all');
+  const [feedFilter, setFeedFilter] = useState('all');
+  const [showAllReady, setShowAllReady] = useState(false);
+  const [showAllBlockers, setShowAllBlockers] = useState(false);
   const [opStatus, setOpStatus] = useState('');
   const [autoStatus, setAutoStatus] = useState('');
   const [blockerDrafts, setBlockerDrafts] = useState({});
@@ -161,10 +165,35 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
   const isAutopilot = mode === 'autopilot';
   const workers = autopilot.workers || [];
   const pipelineRuns = autopilot.pipeline_runs || [];
-  const readyToSubmit = pipelineRuns.filter((r) => r.state === 'approved' && r.tracked_state !== 'applied');
+  const readyToSubmit = pipelineRuns.filter(
+    (r) =>
+      r.clean_ready ??
+      (r.state === 'approved' &&
+        r.tracked_state !== 'applied' &&
+        !(r.reason || '').toLowerCase().startsWith('autopilot paused'))
+  );
+  const readyToSubmitCount = autopilot.ready_to_submit_count ?? readyToSubmit.length;
   const skippedDiagnostics = autopilot.skipped_diagnostics || [];
   const backgroundFeed = autopilot.background_feed || [];
+  const integrations = summary.integrations_health || {};
+  const llmHealth = integrations.llm || {};
+  const gmailHealth = integrations.gmail || {};
   const runCounts = autopilot.dry_run_counts || {};
+  const filteredPipelineRuns = pipelineRuns.filter((r) => {
+    const effective = r.tracked_state === 'applied' ? 'applied' : r.state;
+    if (runFilter === 'ready') return r.clean_ready || (effective === 'approved' && !r.stale_paused);
+    if (runFilter === 'review') return effective === 'needs_approval' || Boolean(r.stale_paused);
+    if (runFilter === 'failed') return effective === 'failed';
+    if (runFilter === 'live') return effective === 'queued' || effective === 'inspecting';
+    return true;
+  });
+  const filteredFeed = backgroundFeed.filter((ev) => {
+    if (feedFilter === 'all') return true;
+    const cat = ev.category || (ev.kind === 'board_sync' ? 'boards' : ev.kind === 'alert' ? 'inbox' : 'application');
+    return cat === feedFilter;
+  });
+  const visibleBlockers = showAllBlockers ? actionableBlockers : actionableBlockers.slice(0, 4);
+  const visibleReady = showAllReady ? readyToSubmit : readyToSubmit.slice(0, 4);
   const showThresholdHint =
     isAutopilot &&
     !autopilot.previews_paused &&
@@ -226,6 +255,13 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
               {profile.resume_filename && <Pill tone="neutral">Résumé: {profile.resume_filename}</Pill>}
               {brain.primary_cloud && <Pill tone="sky">Primary Cloud: {brain.primary_cloud}</Pill>}
               <Pill tone="emerald">{profile.skill_count ?? 0} verified skills</Pill>
+              {profile.experience_years && <Pill tone="neutral">{profile.experience_years} yrs exp</Pill>}
+              {profile.target_roles?.length > 0 && (
+                <Pill tone="neutral">{profile.target_roles.length} target roles</Pill>
+              )}
+              {profile.locations?.length > 0 && (
+                <Pill tone="neutral">{profile.locations.slice(0, 2).join(', ')}</Pill>
+              )}
               {brain.notice_days != null && (
                 <Pill tone="neutral">
                   Notice: {brain.notice_days === 0 ? 'Immediate (0d)' : `${brain.notice_days}d`}
@@ -247,9 +283,17 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           </div>
         </div>
         <div className="briefing-queue">
-          <strong>{summary.awaiting_review_count}</strong>{' '}
-          {summary.awaiting_review_count === 1 ? 'preview' : 'previews'} awaiting review
-          <div>
+          <div className="space-y-1.5">
+            <div>
+              <strong>{readyToSubmitCount}</strong>{' '}
+              {readyToSubmitCount === 1 ? 'verified app' : 'verified apps'} ready to submit
+            </div>
+            <div className="text-xs text-[var(--jm-muted)]">
+              <strong>{summary.awaiting_review_count}</strong>{' '}
+              {summary.awaiting_review_count === 1 ? 'preview' : 'previews'} awaiting review
+            </div>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2">
             <button type="button" className="quiet" onClick={() => openPanel('Dry runs')}>
               Open previews <Icon name="arrow" />
             </button>
@@ -291,6 +335,246 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
               </ActionButton>
             </div>
           </div>
+        </GlassCard>
+      )}
+
+      {(pendingDecisions.length > 0 || actionableBlockers.length > 0 || handoffOnly.length > 0) && (
+        <GlassCard className="mb-5 border-amber-500/35 bg-amber-500/5 p-4" aria-label="Career Brain and pending decisions">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-amber-400" />
+              <h3 className="text-sm font-bold text-[var(--jm-text)]">
+                What Needs Your Decision Now ({pendingDecisions.length + actionableBlockers.length})
+              </h3>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {actionableBlockers.length > 4 && (
+                <button
+                  type="button"
+                  className="quiet text-xs"
+                  onClick={() => setShowAllBlockers((v) => !v)}
+                >
+                  {showAllBlockers ? 'Show top 4' : `Show all (${actionableBlockers.length})`}
+                </button>
+              )}
+              <button type="button" className="quiet text-xs" onClick={() => openPanel('Dry runs')}>
+                Open Review Queue →
+              </button>
+            </div>
+          </div>
+
+          {pendingDecisions.length > 0 && (
+            <div className="mb-3 grid gap-3 md:grid-cols-2">
+              {pendingDecisions.map((dec) => {
+                const draftVal = decisionDrafts[dec.id] || '';
+                return (
+                  <div
+                    key={dec.id}
+                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
+                  >
+                    <div>
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        <Pill tone={dec.priority === 'high' ? 'amber' : 'sky'}>
+                          {dec.priority === 'high' ? 'Résumé Cascade' : '1-Time Setup'}
+                        </Pill>
+                        <span className="text-xs font-bold text-[var(--jm-text)]">{dec.title}</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--jm-muted)]">{dec.prompt}</p>
+                      {Array.isArray(dec.suggested_roles) && dec.suggested_roles.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {dec.suggested_roles.map((r) => (
+                            <Pill key={r} tone="lime">{r}</Pill>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {Array.isArray(dec.presets) &&
+                        dec.presets.map((preset) => (
+                          <ActionButton
+                            key={preset.value}
+                            size="sm"
+                            variant="secondary"
+                            loading={autoBusy}
+                            onClick={() =>
+                              autoAct(async () => {
+                                const res = await request('/api/summary/resolve-decision', 'POST', {
+                                  decision_id: dec.id,
+                                  action: 'apply',
+                                  value: preset.value,
+                                });
+                                setAutoStatus(res.detail || 'Saved decision.');
+                                await Promise.all([refresh(), blockersRes.refresh()]);
+                              })
+                            }
+                          >
+                            {preset.label}
+                          </ActionButton>
+                        ))}
+                      {dec.id === 'salary_expectation' && (
+                        <>
+                          <input
+                            type="text"
+                            value={draftVal}
+                            onChange={(e) => setDecisionDrafts((p) => ({ ...p, [dec.id]: e.target.value }))}
+                            placeholder="e.g. INR 1600000 or 16 LPA"
+                            className="min-w-[9rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                          />
+                          <ActionButton
+                            size="sm"
+                            loading={autoBusy}
+                            disabled={!draftVal.trim()}
+                            onClick={() =>
+                              autoAct(async () => {
+                                const res = await request('/api/summary/resolve-decision', 'POST', {
+                                  decision_id: dec.id,
+                                  action: 'apply',
+                                  value: draftVal.trim(),
+                                });
+                                setAutoStatus(res.detail || 'Saved expectation.');
+                                await Promise.all([refresh(), blockersRes.refresh()]);
+                              })
+                            }
+                          >
+                            Save
+                          </ActionButton>
+                        </>
+                      )}
+                      {dec.id === 'missing_resume_file' ? (
+                        <ActionButton size="sm" variant="secondary" onClick={() => openPanel('Profile')}>
+                          {dec.action_label || 'Upload in Profile'}
+                        </ActionButton>
+                      ) : !dec.presets ? (
+                        <>
+                          <ActionButton
+                            size="sm"
+                            loading={autoBusy}
+                            onClick={() =>
+                              autoAct(async () => {
+                                const res = await request('/api/summary/resolve-decision', 'POST', {
+                                  decision_id: dec.id,
+                                  action: 'apply',
+                                  value: draftVal,
+                                });
+                                setAutoStatus(res.detail || 'Applied update.');
+                                await Promise.all([refresh(), blockersRes.refresh()]);
+                              })
+                            }
+                          >
+                            {dec.action_label || 'Apply'}
+                          </ActionButton>
+                          {dec.dismiss_label && (
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              loading={autoBusy}
+                              onClick={() =>
+                                autoAct(async () => {
+                                  const res = await request('/api/summary/resolve-decision', 'POST', {
+                                    decision_id: dec.id,
+                                    action: 'dismiss',
+                                    value: '',
+                                  });
+                                  setAutoStatus(res.detail || 'Dismissed.');
+                                  await refresh();
+                                })
+                              }
+                            >
+                              {dec.dismiss_label}
+                            </ActionButton>
+                          )}
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {visibleBlockers.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {visibleBlockers.map((blk) => {
+                const draft = blockerDrafts[blk.question_key] ?? blk.suggested_answer ?? '';
+                const useTextarea = blk.type === 'textarea' || draft.length > 90;
+                return (
+                  <div
+                    key={blk.question_key}
+                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
+                  >
+                    <div>
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        <Pill tone="amber">
+                          Unblocks {blk.affected_count} app{blk.affected_count > 1 ? 's' : ''}
+                        </Pill>
+                        {blk.needs_ai_review && <Pill tone="sky">AI Draft Ready — Review</Pill>}
+                        <span className="text-[11px] text-[var(--jm-muted)]">{blk.companies.slice(0, 3).join(', ')}</span>
+                      </div>
+                      <p className="text-xs font-semibold text-[var(--jm-text)]">{blk.question_label}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {blk.options && blk.options.length > 0 ? (
+                        <select
+                          value={draft}
+                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                          className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                        >
+                          <option value="">Select verified answer…</option>
+                          {blk.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : useTextarea ? (
+                        <textarea
+                          rows={3}
+                          value={draft}
+                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                          placeholder="Review or refine verified reusable answer…"
+                          className="min-w-[12rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          value={draft}
+                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                          placeholder="Enter reusable verified answer…"
+                          className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                        />
+                      )}
+                      <ActionButton
+                        size="sm"
+                        loading={autoBusy}
+                        disabled={!draft.trim()}
+                        onClick={() =>
+                          autoAct(async () => {
+                            setAutoStatus('');
+                            const res = await request('/api/dry-runs/blockers/resolve', 'POST', {
+                              question_label: blk.question_label,
+                              answer: draft.trim(),
+                            });
+                            setAutoStatus(
+                              `Saved "${blk.question_label.slice(0, 36)}…" · updated ${res.updated}, auto-approved ${res.approved} app(s).`
+                            );
+                            await Promise.all([refresh(), blockersRes.refresh()]);
+                          })
+                        }
+                      >
+                        {blk.needs_ai_review ? 'Approve & Unblock' : 'Save & Unblock'} {blk.affected_count}
+                      </ActionButton>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {handoffOnly.length > 0 && (
+            <p className="mt-2.5 text-[11px] text-[var(--jm-muted)]">
+              {handoffOnly.length} optional EEO / demographic disclosure{handoffOnly.length > 1 ? 's' : ''} ({handoffOnly.slice(0, 3).map((h) => h.question_label).join(', ')}) remain employer-site handoff-only by policy.
+            </p>
+          )}
         </GlassCard>
       )}
 
@@ -483,6 +767,86 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           )}
         </div>
 
+        <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4" aria-label="Integrations and Career Brain health">
+          <button
+            type="button"
+            onClick={() => openPanel('Settings')}
+            className="rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-3 py-2 text-left text-xs transition hover:border-[var(--jm-accent)]"
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="font-semibold text-[var(--jm-text)]">LLM Engine</span>
+              <Pill tone={!llmHealth.configured ? 'rose' : llmHealth.quota_risk ? 'amber' : 'emerald'}>
+                {!llmHealth.configured ? 'Unset' : llmHealth.quota_risk ? '429 Risk' : 'Ready'}
+              </Pill>
+            </div>
+            <p className="mt-1 truncate text-[11px] text-[var(--jm-muted)]">
+              {llmHealth.configured ? `${llmHealth.provider}/${llmHealth.model}` : 'Configure Gemini / LLM in Settings'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openPanel('Settings')}
+            className="rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-3 py-2 text-left text-xs transition hover:border-[var(--jm-accent)]"
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="font-semibold text-[var(--jm-text)]">Gmail Alerts</span>
+              <Pill tone={gmailHealth.configured ? 'emerald' : 'neutral'}>
+                {gmailHealth.configured ? `${gmailHealth.parsed_jobs ?? 0}/${gmailHealth.inbox_total ?? 0}` : 'Off'}
+              </Pill>
+            </div>
+            <p className="mt-1 truncate text-[11px] text-[var(--jm-muted)]">
+              {gmailHealth.configured
+                ? `${gmailHealth.parsed_jobs ?? 0} parsed jobs${gmailHealth.pending_naukri_zero ? ` · ${gmailHealth.pending_naukri_zero} historical Naukri @ 0` : ''}`
+                : 'Connect Gmail OAuth / App Password'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openPanel('Settings')}
+            className="rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-3 py-2 text-left text-xs transition hover:border-[var(--jm-accent)]"
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="font-semibold text-[var(--jm-text)]">Channels &amp; Ext</span>
+              <Pill
+                tone={
+                  integrations.telegram?.configured || integrations.whatsapp?.configured || integrations.extension_connected
+                    ? 'emerald'
+                    : 'neutral'
+                }
+              >
+                {[
+                  integrations.telegram?.configured && 'TG',
+                  integrations.whatsapp?.configured && 'WA',
+                  integrations.extension_connected && 'Ext',
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || 'None'}
+              </Pill>
+            </div>
+            <p className="mt-1 truncate text-[11px] text-[var(--jm-muted)]">
+              TG {integrations.telegram?.configured ? 'on' : 'off'} · WA {integrations.whatsapp?.configured ? 'on' : 'off'} · Chrome {integrations.extension_connected ? 'paired' : 'unpaired'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openPanel('Profile')}
+            className="rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-3 py-2 text-left text-xs transition hover:border-[var(--jm-accent)]"
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="font-semibold text-[var(--jm-text)]">Career Brain Assets</span>
+              <Pill tone={(integrations.tailored_resume_count ?? 0) > 0 ? 'emerald' : 'amber'}>
+                {integrations.tailored_resume_count ?? 0} tailored
+              </Pill>
+            </div>
+            <p className="mt-1 truncate text-[11px] text-[var(--jm-muted)]">
+              {integrations.outreach_draft_count ?? 0} outreach · LinkedIn {integrations.linkedin_audit_at ? 'synced' : 'pending'}
+            </p>
+          </button>
+        </div>
+
         <div className="mt-4 grid gap-4 lg:grid-cols-2">
           <div className="min-w-0 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-3">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -490,11 +854,25 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" /> Per-Application Live Status
               </h4>
               <div className="flex flex-wrap gap-1.5 text-[11px]">
-                <Pill tone="sky">Queued {runCounts.queued ?? 0}</Pill>
-                <Pill tone="amber">Inspecting {runCounts.inspecting ?? 0}</Pill>
-                <Pill tone="amber">Review {runCounts.needs_approval ?? 0}</Pill>
-                <Pill tone="emerald">Approved {runCounts.approved ?? 0}</Pill>
-                {(runCounts.failed ?? 0) > 0 && <Pill tone="rose">Failed {runCounts.failed}</Pill>}
+                {[
+                  ['all', `All ${pipelineRuns.length}`],
+                  ['ready', `Ready ${readyToSubmit.length}`],
+                  ['review', `Review ${runCounts.needs_approval ?? 0}`],
+                  ['failed', `Failed ${runCounts.failed ?? 0}`],
+                ].map(([key, caption]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setRunFilter(key)}
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold transition ${
+                      runFilter === key
+                        ? 'bg-[var(--jm-accent)] text-black'
+                        : 'border border-[var(--jm-border)] bg-[var(--jm-surface)] text-[var(--jm-muted)]'
+                    }`}
+                  >
+                    {caption}
+                  </button>
+                ))}
                 {(runCounts.needs_approval ?? 0) > 0 && (
                   <ActionButton
                     size="sm"
@@ -513,13 +891,15 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                 )}
               </div>
             </div>
-            {pipelineRuns.length === 0 ? (
+            {filteredPipelineRuns.length === 0 ? (
               <p className="py-4 text-center text-xs text-[var(--jm-muted)]">
-                No application dry-runs queued yet. Click Run Sweep Now or queue from Matches.
+                {pipelineRuns.length === 0
+                  ? 'No application dry-runs queued yet. Click Run Sweep Now or queue from Matches.'
+                  : 'No runs match this filter.'}
               </p>
             ) : (
               <ul className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                {pipelineRuns.map((run) => {
+                {filteredPipelineRuns.map((run) => {
                   const steps = Array.isArray(run.audit) ? run.audit : [];
                   const lastStep = steps[steps.length - 1];
                   const effectiveState = run.tracked_state === 'applied' ? 'applied' : run.state;
@@ -544,19 +924,65 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                             {run.fillable_total > 0 && (
                               <Pill tone="neutral">Form {run.form_pct ?? 0}%</Pill>
                             )}
-                            <Pill tone={RUN_STATE_TONE[effectiveState] || 'neutral'}>
-                              {effectiveState === 'approved'
-                                ? 'Approved · Ready Autofill'
-                                : label(effectiveState)}
+                            <Pill tone={run.stale_paused ? 'amber' : RUN_STATE_TONE[effectiveState] || 'neutral'}>
+                              {run.stale_paused
+                                ? 'Stale Pause — Check'
+                                : effectiveState === 'approved'
+                                  ? 'Approved · Ready Autofill'
+                                  : label(effectiveState)}
                             </Pill>
                           </div>
-                          <button
-                            type="button"
-                            className="quiet text-[11px]"
-                            onClick={() => (openWatch ? openWatch(run.id) : openPanel('Dry runs', { runId: run.id }))}
-                          >
-                            {['queued', 'inspecting'].includes(effectiveState) ? 'Watch Live Stream' : 'Watch Replay & Form'}
-                          </button>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {run.destination && run.clean_ready && (
+                              <a
+                                href={run.destination}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="quiet text-[11px]"
+                              >
+                                Open ATS ↗
+                              </a>
+                            )}
+                            {effectiveState === 'failed' && (
+                              <button
+                                type="button"
+                                className="quiet text-[11px]"
+                                disabled={autoBusy}
+                                onClick={() =>
+                                  autoAct(async () => {
+                                    await request(`/api/dry-runs/${run.id}/retry`, 'POST');
+                                    setAutoStatus(`Re-queued preview for ${run.company}.`);
+                                    await refresh();
+                                  })
+                                }
+                              >
+                                Retry
+                              </button>
+                            )}
+                            {effectiveState !== 'applied' && (effectiveState === 'failed' || run.stale_paused || effectiveState === 'needs_approval') && (
+                              <button
+                                type="button"
+                                className="quiet text-[11px] text-rose-400"
+                                disabled={autoBusy}
+                                onClick={() =>
+                                  autoAct(async () => {
+                                    await request(`/api/dry-runs/${run.id}/dismiss`, 'POST');
+                                    setAutoStatus(`Dismissed ${run.company} from active queue.`);
+                                    await Promise.all([refresh(), blockersRes.refresh()]);
+                                  })
+                                }
+                              >
+                                Dismiss
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="quiet text-[11px]"
+                              onClick={() => (openWatch ? openWatch(run.id) : openPanel('Dry runs', { runId: run.id }))}
+                            >
+                              {['queued', 'inspecting'].includes(effectiveState) ? 'Watch Live Stream' : 'Watch & Submit'}
+                            </button>
+                          </div>
                         </div>
                       </div>
                       <div className="mt-1.5 space-y-1">
@@ -585,21 +1011,42 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           </div>
 
           <div className="min-w-0 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-3">
-            <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <h4 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[var(--jm-muted)]">
                 <Activity className="h-3.5 w-3.5 text-lime-400" /> Background Activity Feed
               </h4>
-              <span className="text-[11px] text-[var(--jm-muted)]">
-                Latest {backgroundFeed.length} events
-              </span>
+              <div className="flex flex-wrap items-center gap-1">
+                {[
+                  ['all', 'All'],
+                  ['application', 'Apps'],
+                  ['inbox', 'Inbox'],
+                  ['boards', 'Boards'],
+                  ['system', 'System'],
+                ].map(([key, caption]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setFeedFilter(key)}
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold transition ${
+                      feedFilter === key
+                        ? 'bg-[var(--jm-accent)] text-black'
+                        : 'border border-[var(--jm-border)] bg-[var(--jm-surface)] text-[var(--jm-muted)]'
+                    }`}
+                  >
+                    {caption}
+                  </button>
+                ))}
+              </div>
             </div>
-            {backgroundFeed.length === 0 ? (
+            {filteredFeed.length === 0 ? (
               <p className="py-4 text-center text-xs text-[var(--jm-muted)]">
-                Background activity events will appear here as workers poll boards, score jobs, and run dry runs.
+                {backgroundFeed.length === 0
+                  ? 'Background activity events will appear here as workers poll boards, score jobs, and run dry runs.'
+                  : 'No activity events in this category yet.'}
               </p>
             ) : (
               <ul className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
-                {backgroundFeed.map((ev) => (
+                {filteredFeed.map((ev) => (
                   <li
                     key={ev.id}
                     className="flex items-start justify-between gap-2 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] px-2.5 py-2 text-xs"
@@ -640,12 +1087,23 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                 <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                 <span>Ready for Final Submit ({readyToSubmit.length} verified &amp; pre-filled)</span>
               </div>
-              <button type="button" className="quiet text-xs" onClick={() => openPanel('Outreach')}>
-                Open Auto-Drafted Outreach →
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                {readyToSubmit.length > 4 && (
+                  <button
+                    type="button"
+                    className="quiet text-xs"
+                    onClick={() => setShowAllReady((v) => !v)}
+                  >
+                    {showAllReady ? 'Show fewer' : `Show all (${readyToSubmit.length})`}
+                  </button>
+                )}
+                <button type="button" className="quiet text-xs" onClick={() => openPanel('Outreach')}>
+                  Open Auto-Drafted Outreach →
+                </button>
+              </div>
             </div>
             <div className="grid gap-2 md:grid-cols-2">
-              {readyToSubmit.slice(0, 4).map((run) => (
+              {visibleReady.map((run) => (
                 <div
                   key={`ready-${run.id}`}
                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] px-3 py-2 text-xs"
@@ -656,7 +1114,12 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                       {run.company} · <span className="uppercase">{run.ats_type}</span> · {run.fillable_answered}/{run.fillable_total} ready
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-2">
+                    {run.destination && (
+                      <a href={run.destination} target="_blank" rel="noreferrer" className="quiet text-[11px]">
+                        Open ATS ↗
+                      </a>
+                    )}
                     <ActionButton
                       size="sm"
                       onClick={() => (openWatch ? openWatch(run.id) : openPanel('Dry runs', { runId: run.id }))}
@@ -708,235 +1171,6 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
         )}
       </GlassCard>
 
-      {(pendingDecisions.length > 0 || actionableBlockers.length > 0 || handoffOnly.length > 0) && (
-        <GlassCard className="mb-5 border-amber-500/35 bg-amber-500/5 p-4" aria-label="Career Brain and pending decisions">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-amber-400" />
-              <h3 className="text-sm font-bold text-[var(--jm-text)]">
-                What Needs Your Decision Now ({pendingDecisions.length + actionableBlockers.length})
-              </h3>
-            </div>
-            <button type="button" className="quiet text-xs" onClick={() => openPanel('Dry runs')}>
-              Open Review Queue →
-            </button>
-          </div>
-
-          {pendingDecisions.length > 0 && (
-            <div className="mb-3 grid gap-3 md:grid-cols-2">
-              {pendingDecisions.map((dec) => {
-                const draftVal = decisionDrafts[dec.id] || '';
-                return (
-                  <div
-                    key={dec.id}
-                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
-                  >
-                    <div>
-                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                        <Pill tone={dec.priority === 'high' ? 'amber' : 'sky'}>
-                          {dec.priority === 'high' ? 'Résumé Cascade' : '1-Time Setup'}
-                        </Pill>
-                        <span className="text-xs font-bold text-[var(--jm-text)]">{dec.title}</span>
-                      </div>
-                      <p className="text-[11px] text-[var(--jm-muted)]">{dec.prompt}</p>
-                      {Array.isArray(dec.suggested_roles) && dec.suggested_roles.length > 0 && (
-                        <div className="mt-1.5 flex flex-wrap gap-1">
-                          {dec.suggested_roles.map((r) => (
-                            <Pill key={r} tone="lime">{r}</Pill>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {Array.isArray(dec.presets) &&
-                        dec.presets.map((preset) => (
-                          <ActionButton
-                            key={preset.value}
-                            size="sm"
-                            variant="secondary"
-                            loading={autoBusy}
-                            onClick={() =>
-                              autoAct(async () => {
-                                const res = await request('/api/summary/resolve-decision', 'POST', {
-                                  decision_id: dec.id,
-                                  action: 'apply',
-                                  value: preset.value,
-                                });
-                                setAutoStatus(res.detail || 'Saved decision.');
-                                await Promise.all([refresh(), blockersRes.refresh()]);
-                              })
-                            }
-                          >
-                            {preset.label}
-                          </ActionButton>
-                        ))}
-                      {dec.id === 'salary_expectation' && (
-                        <>
-                          <input
-                            type="text"
-                            value={draftVal}
-                            onChange={(e) => setDecisionDrafts((p) => ({ ...p, [dec.id]: e.target.value }))}
-                            placeholder="e.g. INR 1600000 or 16 LPA"
-                            className="min-w-[9rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
-                          />
-                          <ActionButton
-                            size="sm"
-                            loading={autoBusy}
-                            disabled={!draftVal.trim()}
-                            onClick={() =>
-                              autoAct(async () => {
-                                const res = await request('/api/summary/resolve-decision', 'POST', {
-                                  decision_id: dec.id,
-                                  action: 'apply',
-                                  value: draftVal.trim(),
-                                });
-                                setAutoStatus(res.detail || 'Saved expectation.');
-                                await Promise.all([refresh(), blockersRes.refresh()]);
-                              })
-                            }
-                          >
-                            Save
-                          </ActionButton>
-                        </>
-                      )}
-                      {dec.id === 'missing_resume_file' ? (
-                        <ActionButton size="sm" variant="secondary" onClick={() => openPanel('Profile')}>
-                          {dec.action_label || 'Upload in Profile'}
-                        </ActionButton>
-                      ) : !dec.presets ? (
-                        <>
-                          <ActionButton
-                            size="sm"
-                            loading={autoBusy}
-                            onClick={() =>
-                              autoAct(async () => {
-                                const res = await request('/api/summary/resolve-decision', 'POST', {
-                                  decision_id: dec.id,
-                                  action: 'apply',
-                                  value: draftVal,
-                                });
-                                setAutoStatus(res.detail || 'Applied update.');
-                                await Promise.all([refresh(), blockersRes.refresh()]);
-                              })
-                            }
-                          >
-                            {dec.action_label || 'Apply'}
-                          </ActionButton>
-                          {dec.dismiss_label && (
-                            <ActionButton
-                              size="sm"
-                              variant="secondary"
-                              loading={autoBusy}
-                              onClick={() =>
-                                autoAct(async () => {
-                                  const res = await request('/api/summary/resolve-decision', 'POST', {
-                                    decision_id: dec.id,
-                                    action: 'dismiss',
-                                    value: '',
-                                  });
-                                  setAutoStatus(res.detail || 'Dismissed.');
-                                  await refresh();
-                                })
-                              }
-                            >
-                              {dec.dismiss_label}
-                            </ActionButton>
-                          )}
-                        </>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {actionableBlockers.length > 0 && (
-            <div className="grid gap-3 md:grid-cols-2">
-              {actionableBlockers.slice(0, 4).map((blk) => {
-                const draft = blockerDrafts[blk.question_key] ?? blk.suggested_answer ?? '';
-                const useTextarea = blk.type === 'textarea' || draft.length > 90;
-                return (
-                  <div
-                    key={blk.question_key}
-                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
-                  >
-                    <div>
-                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                        <Pill tone="amber">
-                          Unblocks {blk.affected_count} app{blk.affected_count > 1 ? 's' : ''}
-                        </Pill>
-                        {blk.needs_ai_review && <Pill tone="sky">AI Draft Ready — Review</Pill>}
-                        <span className="text-[11px] text-[var(--jm-muted)]">{blk.companies.slice(0, 3).join(', ')}</span>
-                      </div>
-                      <p className="text-xs font-semibold text-[var(--jm-text)]">{blk.question_label}</p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {blk.options && blk.options.length > 0 ? (
-                        <select
-                          value={draft}
-                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
-                          className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
-                        >
-                          <option value="">Select verified answer…</option>
-                          {blk.options.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
-                      ) : useTextarea ? (
-                        <textarea
-                          rows={3}
-                          value={draft}
-                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
-                          placeholder="Review or refine verified reusable answer…"
-                          className="min-w-[12rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
-                        />
-                      ) : (
-                        <input
-                          type="text"
-                          value={draft}
-                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
-                          placeholder="Enter reusable verified answer…"
-                          className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
-                        />
-                      )}
-                      <ActionButton
-                        size="sm"
-                        loading={autoBusy}
-                        disabled={!draft.trim()}
-                        onClick={() =>
-                          autoAct(async () => {
-                            setAutoStatus('');
-                            const res = await request('/api/dry-runs/blockers/resolve', 'POST', {
-                              question_label: blk.question_label,
-                              answer: draft.trim(),
-                            });
-                            setAutoStatus(
-                              `Saved "${blk.question_label.slice(0, 36)}…" · updated ${res.updated}, auto-approved ${res.approved} app(s).`
-                            );
-                            await Promise.all([refresh(), blockersRes.refresh()]);
-                          })
-                        }
-                      >
-                        {blk.needs_ai_review ? 'Approve & Unblock' : 'Save & Unblock'} {blk.affected_count}
-                      </ActionButton>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {handoffOnly.length > 0 && (
-            <p className="mt-2.5 text-[11px] text-[var(--jm-muted)]">
-              {handoffOnly.length} optional EEO / demographic disclosure{handoffOnly.length > 1 ? 's' : ''} ({handoffOnly.slice(0, 3).map((h) => h.question_label).join(', ')}) remain employer-site handoff-only by policy.
-            </p>
-          )}
-        </GlassCard>
-      )}
-
       {topMatches.length > 0 && (
         <GlassCard className="mb-5 p-4" aria-label="Top Live Fits Showcase">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -950,11 +1184,12 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           </div>
           <div className="grid gap-3 md:grid-cols-3">
             {topMatches.slice(0, 3).map((job) => {
+              const jid = job.job_id ?? job.id;
               const pct = Math.max(0, Math.min(100, Math.round(job.score ?? 0)));
               const dash = Math.round(100.5 * (1 - pct / 100) * 10) / 10;
               return (
                 <div
-                  key={`showcase-${job.id}`}
+                  key={`showcase-${jid}`}
                   className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-3"
                 >
                   <div className="flex items-start justify-between gap-2.5">
@@ -990,7 +1225,7 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                         loading={opBusy}
                         onClick={() =>
                           opAct(async () => {
-                            const run = await request('/api/dry-runs/watch-run', 'POST', { job_id: job.id });
+                            const run = await request('/api/dry-runs/watch-run', 'POST', { job_id: job.job_id ?? job.id });
                             if (run?.id) openWatch(run.id);
                           })
                         }
@@ -1086,33 +1321,6 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           </div>
         )}
       </GlassCard>
-
-      {profile.has_profile && (
-        <section className="card profile-strip" aria-label="Active profile criteria">
-          <div className="profile-strip-info">
-            <strong>Active profile criteria</strong>
-            <p className="subtle">
-              {[
-                `${profile.skill_count} approved skills`,
-                profile.experience_years && `${profile.experience_years} yrs exp`,
-                profile.target_roles?.length ? `${profile.target_roles.length} target roles` : 'No target roles set',
-                profile.locations?.length ? profile.locations.join(', ') : 'Any location',
-                profile.resume_filename && `Résumé: ${profile.resume_filename}`,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </p>
-          </div>
-          <div className="toolbar">
-            <button type="button" className="secondary" onClick={() => openPanel('Profile')}>
-              Edit profile
-            </button>
-            <button type="button" className="secondary" onClick={() => openPanel('Settings')}>
-              Preferences
-            </button>
-          </div>
-        </section>
-      )}
 
       <div className="summary-meta">
         <p className="sync-status">

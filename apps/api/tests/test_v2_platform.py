@@ -406,12 +406,32 @@ class V2PlatformTests(unittest.TestCase):
                 if "AS queued" in sql:
                     return _FakeCursor(row={"queued": 0, "inspecting": 1, "needs_approval": 0, "approved": 1, "rejected": 0, "failed": 0})
                 if "FROM application_dry_runs run" in sql:
+                    return _FakeCursor(rows=[
+                        {
+                            "id": "r1", "job_id": 10, "company": "Tekion", "title": "DevOps Engineer",
+                            "ats_type": "ashby", "destination": "https://jobs.ashbyhq.com/tekion/10",
+                            "state": "inspecting", "reason": None, "tracked_state": None, "receipt_ref": None,
+                            "audit": [{"event": "autopilot_auto_queued", "at": now.isoformat()}],
+                            "created_at": now, "updated_at": now,
+                        },
+                        {
+                            "id": "r2", "job_id": 11, "company": "Contentstack", "title": "Senior SRE",
+                            "ats_type": "lever", "destination": "https://jobs.lever.co/contentstack/11",
+                            "state": "approved", "reason": "Autopilot verified 8 field(s)", "tracked_state": None, "receipt_ref": None,
+                            "audit": [], "created_at": now, "updated_at": now,
+                        },
+                        {
+                            "id": "r3", "job_id": 12, "company": "OldCorp", "title": "Legacy SRE",
+                            "ats_type": "greenhouse", "destination": "https://boards.greenhouse.io/old/12",
+                            "state": "approved", "reason": "Autopilot paused: Required field missing", "tracked_state": None, "receipt_ref": None,
+                            "audit": [], "created_at": now, "updated_at": now,
+                        },
+                    ])
+                if "FROM job_alerts_inbox" in sql:
                     return _FakeCursor(rows=[{
-                        "id": "r1", "job_id": 10, "company": "Tekion", "title": "DevOps Engineer",
-                        "ats_type": "ashby", "destination": "https://jobs.ashbyhq.com/tekion/10",
-                        "state": "inspecting", "reason": None, "tracked_state": None, "receipt_ref": None,
-                        "audit": [{"event": "autopilot_auto_queued", "at": now.isoformat()}],
-                        "created_at": now, "updated_at": now,
+                        "id": 99, "provider": "gmail", "sender": "naukri@messages.naukri.com",
+                        "subject": "Career Opportunity | AWS DevOps Engineer",
+                        "parsed_count": 1, "created_at": now,
                     }])
                 if "FROM agent_runs r" in sql:
                     return _FakeCursor(rows=[])
@@ -433,9 +453,14 @@ class V2PlatformTests(unittest.TestCase):
         self.assertEqual(snap["automation_mode"], "autopilot")
         self.assertEqual(snap["direct_ats_ready_count"], 1)
         self.assertEqual(snap["best_live_score"], 68)
+        self.assertEqual(snap["ready_to_submit_count"], 1)
+        self.assertTrue(snap["pipeline_runs"][1]["clean_ready"])
+        self.assertTrue(snap["pipeline_runs"][2]["stale_paused"])
+        self.assertFalse(snap["pipeline_runs"][2]["clean_ready"])
         self.assertEqual(len(snap["workers"]), 1)
         self.assertEqual(snap["pipeline_runs"][0]["company"], "Tekion")
         self.assertEqual(snap["background_feed"][0]["event"], "autopilot_auto_queued")
+        self.assertTrue(any(item["category"] == "inbox" for item in snap["background_feed"]))
 
     def test_rendercv_preview_and_role_tailor_preserve_honest_scores(self):
         from jobmate.resume_pdf import render_resume_preview_pages

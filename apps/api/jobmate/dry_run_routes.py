@@ -797,6 +797,39 @@ def retry_run(owner: Owner, run_id: UUID):
         ).fetchone()
 
 
+@router.post("/{run_id}/dismiss", dependencies=MUTATION)
+def dismiss_run(owner: Owner, run_id: UUID):
+    """Mark an unwanted queued/paused/approved/failed preview as rejected so it clears active queues."""
+    with connect() as db:
+        run = db.execute(
+            """SELECT r.id, r.state, j.company_title_hash
+               FROM application_dry_runs r JOIN jobs j ON j.id = r.job_id
+               WHERE r.id = %s AND r.owner_id = %s FOR UPDATE OF r""",
+            (run_id, owner),
+        ).fetchone()
+        if not run:
+            raise HTTPException(404, "Dry run not found")
+        tracked = db.execute(
+            "SELECT state FROM tracked_applications WHERE owner_id = %s AND company_title_hash = %s ORDER BY updated_at DESC LIMIT 1",
+            (owner, run["company_title_hash"]),
+        ).fetchone()
+        if tracked and tracked["state"] == "applied":
+            raise HTTPException(409, "Cannot dismiss an application already marked applied")
+        return db.execute(
+            """UPDATE application_dry_runs
+               SET state = 'rejected',
+                   reason = 'Dismissed by owner from workspace',
+                   review_version = review_version + 1,
+                   lease_token = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = now(),
+                   audit = audit || jsonb_build_array(jsonb_build_object('event', 'dismissed', 'detail', 'Dismissed from workspace', 'at', now()))
+               WHERE id = %s
+               RETURNING id, state""",
+            (run_id,),
+        ).fetchone()
+
+
 @router.post("/autopilot-sweep", dependencies=MUTATION)
 def autopilot_sweep(owner: Owner, limit: int = Query(3, ge=1, le=5)):
     """Queue up to `limit` top unapplied DIRECT_ATS matches respecting caps and mode."""
