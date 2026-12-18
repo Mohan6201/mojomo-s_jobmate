@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 DOMAIN_RULES = (
@@ -246,3 +247,135 @@ def dynamic_interview_questions(
             "tip": f"Tie your answer back to collaborating across teams at a company like {company}.",
         },
     ]
+
+
+DOMAIN_BENCHMARK_EXAMPLES: dict[str, list[dict[str, str]]] = {
+    "cloud_devops": [
+        {
+            "category": "CI/CD & Zero-Downtime Deployments",
+            "weak": "Worked on CI/CD pipelines and Docker builds for deploying web services.",
+            "strong": "Automated multi-stage CI/CD pipelines with Docker caching and Trivy scanning to container clusters, cutting build times from [add: 40m] to [add: 10m] with zero downtime.",
+            "why": "Pairs exact automation tooling with measurable build speed and release safety.",
+        },
+        {
+            "category": "Observability & Incident MTTR",
+            "weak": "Used Prometheus, Grafana, and Loki for monitoring production servers.",
+            "strong": "Deployed unified Prometheus, Grafana, Loki, and OpenTelemetry tracing across [add: N] services, reducing incident mean-time-to-resolve (MTTR) by [add: X%].",
+            "why": "Connects telemetry tools directly to incident reliability metrics SRE panels screen for.",
+        },
+        {
+            "category": "Cloud Infrastructure & IAM Hardening",
+            "weak": "Managed cloud servers, databases, load balancers, and IAM permissions.",
+            "strong": "Architected production cloud infrastructure with IaC, scoped least-privilege IAM roles across [add: N] accounts, and high-availability cutovers at [add: 99.9%] uptime.",
+            "why": "Demonstrates ownership, security hygiene, and production reliability.",
+        },
+    ],
+    "frontend_ui": [
+        {
+            "category": "Core Web Vitals & Performance",
+            "weak": "Built React and Next.js pages and improved frontend loading speed.",
+            "strong": "Reduced Largest Contentful Paint (LCP) by [add: X%] and eliminated CLS layout shifts across [add: N] core views using code-splitting and memoized state.",
+            "why": "Quantifies user-perceived speed and rendering discipline.",
+        },
+        {
+            "category": "Design Systems & Accessibility",
+            "weak": "Created UI components with TypeScript and Tailwind CSS.",
+            "strong": "Shipped [add: N]+ WCAG-compliant TypeScript components in a shared design system, cutting feature UI delivery time by [add: X%].",
+            "why": "Shows scalable component architecture and accessibility rigor.",
+        },
+        {
+            "category": "API State & Client Reliability",
+            "weak": "Integrated REST APIs with the frontend application.",
+            "strong": "Engineered resilient client caching and optimistic UI flows over REST/GraphQL for [add: N] daily users, cutting error-state drop-offs by [add: X%].",
+            "why": "Highlights state synchronization and product impact.",
+        },
+    ],
+    "data_ai": [
+        {
+            "category": "Data Pipelines & SLA Reliability",
+            "weak": "Built ETL pipelines using Spark, Airflow, and SQL.",
+            "strong": "Orchestrated incremental Spark/Airflow pipelines processing [add: N TB/day] into Snowflake, improving SLA freshness by [add: X%] and cutting warehouse cost by [add: Y%].",
+            "why": "Shows throughput scale, freshness guarantees, and cost awareness.",
+        },
+        {
+            "category": "ML / LLM Evaluation & Quality",
+            "weak": "Worked on RAG and LLM prompts using Python.",
+            "strong": "Built grounded RAG evaluation harnesses across [add: N] test cases, raising retrieval precision by [add: X%] while keeping p95 latency under [add: Y ms].",
+            "why": "Separates measurable ML engineering from ad-hoc prototyping.",
+        },
+        {
+            "category": "Production Inference & Cost",
+            "weak": "Deployed machine learning models to production APIs.",
+            "strong": "Containerized batch and real-time model serving for [add: N] req/sec with automated drift alerts, lowering GPU/compute spend by [add: X%].",
+            "why": "Proves end-to-end production ML ownership.",
+        },
+    ],
+    "backend_fullstack": [
+        {
+            "category": "API Latency & Scale",
+            "weak": "Developed backend microservices using Python/Java/Go and PostgreSQL.",
+            "strong": "Re-architected high-throughput API endpoints handling [add: N] RPS with query tuning and Redis caching, cutting p95 latency from [add: X ms] to [add: Y ms].",
+            "why": "Pairs concrete backend bottlenecks with p95/throughput gains.",
+        },
+        {
+            "category": "Idempotency & Data Integrity",
+            "weak": "Built webhook and payment processing services.",
+            "strong": "Implemented idempotent event consumers and transactional outbox workflows across [add: N] daily transactions, eliminating duplicate-processing incidents.",
+            "why": "Highlights production safety in distributed backends.",
+        },
+        {
+            "category": "Service Testing & Delivery",
+            "weak": "Wrote unit and integration tests for backend services.",
+            "strong": "Increased automated integration test coverage from [add: X%] to [add: Y%], cutting post-release hotfixes by [add: Z%].",
+            "why": "Ties engineering hygiene directly to release quality.",
+        },
+    ],
+}
+
+
+def benchmark_examples_for_domain(domain_key: str) -> list[dict[str, str]]:
+    return DOMAIN_BENCHMARK_EXAMPLES.get(domain_key) or DOMAIN_BENCHMARK_EXAMPLES["cloud_devops"]
+
+
+ROLE_PHRASE_RE = re.compile(
+    r"\b(?:aws|azure|gcp|cloud|devops|devsecops|site reliability|sre|platform|infrastructure|systems|linux|kubernetes|network|"
+    r"security|appsec|backend|front[- ]?end|full[- ]?stack|software|data|ml|machine learning|ai|python|java|golang|react|product)"
+    r"(?:\s*(?:&|/|and)\s*(?:cloud|devops|platform|infrastructure|systems|reliability|ml|ai))?\s+"
+    r"(?:engineer|developer|architect|administrator|specialist|lead|scientist|analyst|manager)\b",
+    re.IGNORECASE,
+)
+
+
+def infer_roles_from_resume_text(
+    text: str = "",
+    facts: list[dict[str, Any]] | None = None,
+    headline: str = "",
+) -> list[str]:
+    """Extract canonical target roles across header, summary, headline, and experience lines for any domain."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(raw: str) -> None:
+        clean = " ".join(str(raw or "").split())
+        key = clean.casefold()
+        if clean and 4 <= len(clean) <= 64 and key not in seen:
+            seen.add(key)
+            found.append(clean)
+
+    # Check header/headline/top lines first so primary identity ranks #1.
+    top_chunk = "\n".join([headline or ""] + (text or "").splitlines()[:10])
+    for m in ROLE_PHRASE_RE.finditer(top_chunk):
+        _add_candidate(m[0])
+
+    for fact in (facts or []):
+        if fact.get("kind") in {"experience", "headline"}:
+            for m in ROLE_PHRASE_RE.finditer(str(fact.get("value") or "")):
+                _add_candidate(m[0])
+
+    # Normalize headline like "AWS DevOps Engineer" -> also offer concise base role if missing ("DevOps Engineer").
+    if headline:
+        for part in re.split(r"[|/,]", headline):
+            if ROLE_PHRASE_RE.search(part):
+                _add_candidate(part)
+
+    return found[:10]

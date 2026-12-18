@@ -11,12 +11,19 @@ from psycopg.types.json import Jsonb
 
 from .db import connect
 from .dry_run_plan import is_autopilot_eligible, propose
+from .locations import countries_of, location_key
 from .matches import current_inputs, rebuild, rebuild_unscored
 from .models import Preferences
 from .profile_hydration import load_effective_details
 from .resume import extract_candidates
+from .role_intelligence import (
+    CURATED_BOARD_PACKS,
+    infer_domain_profile,
+    infer_roles_from_resume_text,
+    recommended_packs_for_user,
+)
 from .routes_store import rebuild_routes
-from .scoring import ALGORITHM, CANONICAL_CATEGORIES, phrase
+from .scoring import ALGORITHM, CANONICAL_CATEGORIES, infer_preferred_clouds, phrase
 
 LOG = logging.getLogger("jobmate.user_intent")
 
@@ -162,8 +169,22 @@ def auto_calibrate_user_intent(db, owner_id: int) -> dict[str, Any]:
     merged = dict(prefs)
     updated_fields: list[str] = []
 
+    if not prefs.get("target_roles"):
+        latest_ru = db.execute(
+            "SELECT extracted_text FROM resume_uploads WHERE owner_id = %s ORDER BY uploaded_at DESC LIMIT 1",
+            (owner_id,),
+        ).fetchone()
+        inferred_roles = infer_roles_from_resume_text(
+            str((latest_ru or {}).get("extracted_text") or ""),
+            facts,
+            str(details.get("headline") or details.get("current_role_title") or ""),
+        )
+        if inferred_roles:
+            merged["target_roles"] = inferred_roles[:6]
+            updated_fields.append("target_roles")
+
     if not prefs.get("target_seniorities"):
-        inferred_sen = infer_seniorities_from_profile(years, prefs.get("target_roles") or [])
+        inferred_sen = infer_seniorities_from_profile(years, merged.get("target_roles") or [])
         if inferred_sen:
             merged["target_seniorities"] = inferred_sen
             updated_fields.append("target_seniorities")
@@ -174,12 +195,31 @@ def auto_calibrate_user_intent(db, owner_id: int) -> dict[str, Any]:
             merged["target_categories"] = inferred_cats
             updated_fields.append("target_categories")
 
+    if not prefs.get("locations") and details.get("location"):
+        loc_text = str(details["location"]).strip()
+        if countries_of(location_key(loc_text)):
+            merged["locations"] = [loc_text, "Remote"]
+            if not prefs.get("work_modes"):
+                merged["work_modes"] = ["hybrid", "remote", "onsite"]
+            updated_fields.append("locations")
+
     if updated_fields:
         validated = Preferences.model_validate(merged)
         db.execute(
             """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
                ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
             (owner_id, Jsonb(validated.model_dump(mode="json"))),
+        )
+
+    # Seed notice_period saved answer automatically if user already confirmed notice_days in preferences.
+    if merged.get("notice_days") is not None:
+        n_days = int(merged["notice_days"])
+        notice_ans = "Immediate (0 days)" if n_days == 0 else f"{n_days} days"
+        db.execute(
+            """INSERT INTO owner_saved_answers (owner_id, question_key, question_label, answer, source, updated_at)
+               VALUES (%s, 'notice_period', 'Notice Period', %s, 'preferences_sync', now())
+               ON CONFLICT (owner_id, question_key) DO NOTHING""",
+            (owner_id, notice_ans),
         )
 
     if not skills_synced and not updated_fields:
@@ -191,6 +231,330 @@ def auto_calibrate_user_intent(db, owner_id: int) -> dict[str, Any]:
         "target_seniorities": merged.get("target_seniorities", []),
         "target_categories": merged.get("target_categories", []),
     }
+
+
+def rebuild_all_for_inputs(db, owner_id: int, inputs, *, batch_size: int = 500) -> int:
+    """Single centralized 500-row batch rescorer & router shared across profile, résumé, and sync flows."""
+    if inputs is None:
+        return 0
+    evaluated = 0
+    cursor = 0
+    while True:
+        if db is not None:
+            page = rebuild(db, inputs, cursor, batch_size)
+            batch_eval = int(page.get("evaluated") or 0)
+            evaluated += batch_eval
+            through_id = page.get("last_evaluated_id")
+            if through_id and batch_eval:
+                rebuild_routes(db, owner_id, inputs, cursor, batch_eval, through_id)
+            cursor = page.get("next_after_id")
+        else:
+            with connect() as batch_db:
+                page = rebuild(batch_db, inputs, cursor, batch_size)
+                batch_eval = int(page.get("evaluated") or 0)
+                evaluated += batch_eval
+                through_id = page.get("last_evaluated_id")
+                if through_id and batch_eval:
+                    rebuild_routes(batch_db, owner_id, inputs, cursor, batch_eval, through_id)
+                cursor = page.get("next_after_id")
+        if cursor is None:
+            break
+    return evaluated
+
+
+def build_career_brain(db, owner_id: int) -> dict[str, Any]:
+    """Build the unified résumé-driven user model across profile, preferences, saved answers, and boards."""
+    inputs = current_inputs(db, owner_id)
+    revision = inputs[0] if inputs else None
+    facts = inputs[1] if inputs else []
+    prefs = inputs[2] if inputs else {}
+    details = load_effective_details(db, owner_id, facts)
+
+    rev_row = db.execute(
+        "SELECT resume_id FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
+        (owner_id,),
+    ).fetchone() or {}
+    applied_resume_id = rev_row.get("resume_id")
+    latest_ru = db.execute(
+        """SELECT id, filename, char_count, extracted_text, (file_bytes IS NOT NULL) AS has_file, uploaded_at
+           FROM resume_uploads WHERE owner_id = %s ORDER BY uploaded_at DESC LIMIT 1""",
+        (owner_id,),
+    ).fetchone()
+
+    saved_rows = db.execute(
+        "SELECT question_key, answer FROM owner_saved_answers WHERE owner_id = %s",
+        (owner_id,),
+    ).fetchall()
+    saved_map = {r["question_key"]: r["answer"] for r in saved_rows}
+
+    skills = list(
+        dict.fromkeys(
+            [str(s).strip() for s in (details.get("skills") or []) if str(s).strip()]
+            + [str(f.get("value")).strip() for f in facts if f.get("kind") == "skill" and str(f.get("value") or "").strip()]
+        )
+    )
+    raw_years = details.get("experience_years")
+    if raw_years is None:
+        raw_years = next((f.get("value") for f in facts if f.get("kind") == "experience_years"), None)
+    try:
+        years = float(raw_years) if raw_years not in (None, "") else None
+    except (TypeError, ValueError):
+        years = None
+
+    resume_text = str((latest_ru or {}).get("extracted_text") or "")
+    headline = str(details.get("headline") or details.get("current_role_title") or "").strip()
+    inferred_roles = infer_roles_from_resume_text(resume_text, facts, headline)
+    domain_profile = infer_domain_profile(inferred_roles or prefs.get("target_roles"), headline, skills)
+    inferred_cats = infer_categories_from_profile(facts, {"headline": headline}, inferred_roles)
+    inferred_sen = infer_seniorities_from_profile(years, inferred_roles)
+    preferred_clouds = sorted(infer_preferred_clouds(facts, {"target_roles": inferred_roles or prefs.get("target_roles") or []}))
+
+    metric_pat = re.compile(r"\b\d+(?:\.\d+)?%|\b\d+\+|\b\d+\s*(?:ms|mins?|minutes?|hrs?|hours?|accounts?|pipelines?|services?)\b", re.I)
+    achievements = [
+        str(f.get("value") or "").strip()
+        for f in facts
+        if f.get("kind") == "experience" and metric_pat.search(str(f.get("value") or ""))
+    ][:3]
+
+    existing_boards = {
+        (r["source"], r["board"])
+        for r in db.execute("SELECT source, board FROM job_boards").fetchall()
+    }
+    rec_packs = recommended_packs_for_user(inferred_roles or prefs.get("target_roles"), headline, skills)["packs"]
+    missing_pack_boards: list[dict[str, Any]] = []
+    for pack in rec_packs:
+        if not pack.get("recommended"):
+            continue
+        missing = [b for b in pack["boards"] if (b["source"], b["board"]) not in existing_boards]
+        if missing:
+            missing_pack_boards.append({"pack_id": pack["id"], "title": pack["title"], "missing_count": len(missing)})
+
+    latest_rid_str = str(latest_ru["id"]) if latest_ru and latest_ru.get("id") else ""
+    dismissed_rid = saved_map.get("career_brain_dismissed_resume", "")
+    unapplied_resume = bool(latest_ru and applied_resume_id and str(latest_ru["id"]) != str(applied_resume_id))
+    current_cats = set(prefs.get("target_categories") or [])
+    role_drift = bool(
+        inferred_cats
+        and current_cats
+        and current_cats.isdisjoint(set(inferred_cats))
+    )
+    needs_alignment = bool((unapplied_resume or role_drift) and latest_rid_str and dismissed_rid != latest_rid_str)
+
+    return {
+        "has_profile": bool(inputs),
+        "revision": revision,
+        "identity": {
+            "name": details.get("full_name") or next((f.get("value") for f in facts if f.get("kind") == "name"), ""),
+            "headline": headline,
+            "domain_key": domain_profile["domain_key"],
+            "domain_label": domain_profile["domain_label"],
+            "primary_cloud": ", ".join(c.upper() for c in preferred_clouds) if preferred_clouds else "",
+            "experience_years": years,
+            "location": details.get("location") or ", ".join((prefs.get("locations") or [])[:2]),
+            "linkedin_url": details.get("linkedin_url") or "",
+            "github_url": details.get("github_url") or "",
+            "portfolio_url": details.get("portfolio_url") or "",
+            "skills": skills,
+            "skill_count": len(skills),
+            "inferred_roles": inferred_roles,
+            "inferred_categories": inferred_cats,
+            "inferred_seniorities": inferred_sen,
+            "top_achievements": achievements,
+            "resume_id": latest_rid_str,
+            "resume_filename": (latest_ru or {}).get("filename"),
+            "has_resume_file": bool((latest_ru or {}).get("has_file")),
+            "notice_days": prefs.get("notice_days"),
+        },
+        "prefs": prefs,
+        "saved_answers": saved_map,
+        "alignment": {
+            "needs_alignment": needs_alignment,
+            "unapplied_resume": unapplied_resume,
+            "role_drift": role_drift,
+        },
+        "missing_packs": missing_pack_boards,
+    }
+
+
+def pending_decisions_for_owner(db, owner_id: int, *, brain: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Return high-signal actions where Career Brain genuinely waits for user confirmation or one-time input."""
+    b = brain or build_career_brain(db, owner_id)
+    if not b["has_profile"]:
+        return []
+    ident = b["identity"]
+    prefs = b["prefs"]
+    saved = b["saved_answers"]
+    decisions: list[dict[str, Any]] = []
+
+    if b["alignment"]["needs_alignment"] and ident["inferred_roles"]:
+        decisions.append({
+            "id": "resume_alignment",
+            "kind": "resume_alignment",
+            "priority": "high",
+            "title": "Align job radar with updated résumé",
+            "prompt": (
+                f"Your résumé leads with {', '.join(ident['inferred_roles'][:2])} ({ident['domain_label']}). "
+                "Update Target Roles & Categories so matches and Autopilot follow it?"
+            ),
+            "suggested_roles": ident["inferred_roles"][:5],
+            "action_label": "Align & Re-score",
+            "dismiss_label": "Keep Current",
+        })
+
+    if not ident["has_resume_file"]:
+        decisions.append({
+            "id": "missing_resume_file",
+            "kind": "missing_resume_file",
+            "priority": "high",
+            "title": "Upload PDF/DOCX résumé file for ATS forms",
+            "prompt": "External ATS portals require a downloadable PDF or DOCX file. Upload once in Profile to unblock auto-attachments.",
+            "action_label": "Upload in Profile",
+        })
+
+    if prefs.get("notice_days") is None and "notice_period" not in saved:
+        decisions.append({
+            "id": "notice_period",
+            "kind": "notice_period",
+            "priority": "medium",
+            "title": "Confirm your Notice Period once",
+            "prompt": "Almost every employer ATS form and recruiter screen asks joining availability. Pick once to auto-fill everywhere:",
+            "presets": [
+                {"label": "Immediate (0 days)", "value": "0"},
+                {"label": "15 days", "value": "15"},
+                {"label": "30 days", "value": "30"},
+                {"label": "60 days", "value": "60"},
+            ],
+        })
+
+    if not prefs.get("minimum_salary") and not prefs.get("expected_salary") and "expected_ctc" not in saved:
+        decisions.append({
+            "id": "salary_expectation",
+            "kind": "salary_expectation",
+            "priority": "medium",
+            "title": "Set minimum / expected annual compensation",
+            "prompt": "Helps score salary transparency cleanly and answer Expected CTC fields on ATS forms without pausing.",
+            "presets": [
+                {"label": "INR 14 LPA", "value": "INR 1400000"},
+                {"label": "INR 18 LPA", "value": "INR 1800000"},
+                {"label": "INR 24 LPA", "value": "INR 2400000"},
+            ],
+        })
+
+    if b["missing_packs"]:
+        total_missing = sum(p["missing_count"] for p in b["missing_packs"])
+        pack_titles = ", ".join(p["title"] for p in b["missing_packs"][:2])
+        decisions.append({
+            "id": "recommended_boards",
+            "kind": "recommended_boards",
+            "priority": "low",
+            "title": f"Activate {total_missing} verified company boards for {ident['domain_label']}",
+            "prompt": f"Direct career feeds in {pack_titles} aren't polled yet.",
+            "pack_ids": [p["pack_id"] for p in b["missing_packs"]],
+            "action_label": f"Enable {total_missing} Boards & Scan",
+        })
+
+    return decisions
+
+
+def resolve_owner_decision(db, owner_id: int, decision_id: str, action: str = "apply", value: str = "") -> dict[str, Any]:
+    """Apply user's decision from Summary Decision Center and cascade updates cleanly."""
+    brain = build_career_brain(db, owner_id)
+    ident = brain["identity"]
+    prefs = dict(brain["prefs"] or {})
+
+    if decision_id == "resume_alignment":
+        if action == "dismiss":
+            if ident["resume_id"]:
+                db.execute(
+                    """INSERT INTO owner_saved_answers (owner_id, question_key, question_label, answer, source, updated_at)
+                       VALUES (%s, 'career_brain_dismissed_resume', 'Dismissed Resume Alignment', %s, 'user_decision', now())
+                       ON CONFLICT (owner_id, question_key) DO UPDATE SET answer = excluded.answer, updated_at = now()""",
+                    (owner_id, ident["resume_id"]),
+                )
+            return {"resolved": True, "action": "dismissed", "detail": "Kept your existing target preferences."}
+
+        merged = dict(prefs)
+        if ident["inferred_roles"]:
+            merged["target_roles"] = ident["inferred_roles"][:6]
+        if ident["inferred_categories"]:
+            merged["target_categories"] = ident["inferred_categories"]
+        if ident["inferred_seniorities"]:
+            merged["target_seniorities"] = ident["inferred_seniorities"]
+        validated = Preferences.model_validate(merged)
+        db.execute(
+            """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
+               ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
+            (owner_id, Jsonb(validated.model_dump(mode="json"))),
+        )
+        trigger_background_sync(owner_id, full_rebuild=True)
+        return {"resolved": True, "action": "aligned", "detail": f"Aligned targets to {', '.join(merged.get('target_roles', [])[:3])} and queued full re-score."}
+
+    if decision_id == "notice_period":
+        try:
+            days = max(0, min(365, int(re.sub(r"[^\d]", "", value or "") or "0")))
+        except ValueError:
+            days = 0
+        prefs["notice_days"] = days
+        validated = Preferences.model_validate(prefs)
+        db.execute(
+            """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
+               ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
+            (owner_id, Jsonb(validated.model_dump(mode="json"))),
+        )
+        notice_ans = "Immediate (0 days)" if days == 0 else f"{days} days"
+        db.execute(
+            """INSERT INTO owner_saved_answers (owner_id, question_key, question_label, answer, source, updated_at)
+               VALUES (%s, 'notice_period', 'Notice Period', %s, 'user_decision', now())
+               ON CONFLICT (owner_id, question_key) DO UPDATE SET answer = excluded.answer, updated_at = now()""",
+            (owner_id, notice_ans),
+        )
+        trigger_background_sync(owner_id, full_rebuild=False)
+        return {"resolved": True, "action": "notice_saved", "detail": f"Notice period set to {notice_ans}; re-checking paused applications."}
+
+    if decision_id == "salary_expectation":
+        clean = (value or "").strip().upper()
+        cur = next((c for c in ("INR", "USD", "EUR", "GBP", "CAD", "AUD", "SGD") if c in clean), "INR")
+        digits = re.sub(r"[^\d]", "", clean)
+        amount = max(1000, min(100_000_000, int(digits))) if digits else 1400000
+        if "LPA" in clean and amount < 1000:
+            amount = amount * 100000
+        prefs["minimum_salary"] = {"annual_amount": amount, "currency": cur}
+        prefs["expected_salary"] = {"amount": amount, "currency": cur, "period": "year", "confirmed": True}
+        validated = Preferences.model_validate(prefs)
+        db.execute(
+            """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
+               ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
+            (owner_id, Jsonb(validated.model_dump(mode="json"))),
+        )
+        db.execute(
+            """INSERT INTO owner_saved_answers (owner_id, question_key, question_label, answer, source, updated_at)
+               VALUES (%s, 'expected_ctc', 'Expected Annual Compensation', %s, 'user_decision', now())
+               ON CONFLICT (owner_id, question_key) DO UPDATE SET answer = excluded.answer, updated_at = now()""",
+            (owner_id, f"{cur} {amount:,}"),
+        )
+        trigger_background_sync(owner_id, full_rebuild=True)
+        return {"resolved": True, "action": "salary_saved", "detail": f"Saved minimum/expected {cur} {amount:,}/yr and queued re-score."}
+
+    if decision_id == "recommended_boards":
+        added = 0
+        for p in brain["missing_packs"]:
+            pack = CURATED_BOARD_PACKS.get(p["pack_id"])
+            if not pack:
+                continue
+            for b in pack["boards"]:
+                row = db.execute(
+                    """INSERT INTO job_boards (source, board, company, poll_interval_seconds)
+                       VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (source, board) DO NOTHING
+                       RETURNING id""",
+                    (b["source"], b["board"], b["company"], b["poll_interval_seconds"]),
+                ).fetchone()
+                if row:
+                    added += 1
+        db.execute("SELECT pg_notify('jobmate_boards_sync', 'all')")
+        return {"resolved": True, "action": "boards_enabled", "detail": f"Added {added} verified company boards for {ident['domain_label']} and notified ingestion worker."}
+
+    return {"resolved": False, "detail": f"Unknown decision {decision_id}"}
 
 
 def record_implicit_interest(db, owner_id: int, job_id: int) -> None:
@@ -321,18 +685,7 @@ def sync_owner_pipeline_background(owner_id: int, *, full_rebuild: bool = False)
                 if inputs is not None:
                     force_full = full_rebuild or bool(cal.get("calibrated")) or not has_current
                     if force_full:
-                        after_id = 0
-                        while True:
-                            with connect() as batch_db:
-                                page = rebuild(batch_db, inputs, after_id, 500)
-                                evaluated = page.get("evaluated") or 0
-                                through_id = page.get("last_evaluated_id")
-                                summary["scored"] += evaluated
-                                if through_id and evaluated:
-                                    rebuild_routes(batch_db, owner_id, inputs, after_id, evaluated, through_id)
-                                after_id = page.get("next_after_id")
-                            if after_id is None:
-                                break
+                        summary["scored"] += rebuild_all_for_inputs(None, owner_id, inputs, batch_size=500)
                     else:
                         while True:
                             with connect() as batch_db:

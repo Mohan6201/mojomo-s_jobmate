@@ -11,6 +11,7 @@ from .llm import complete_json, resolve_llm_config
 from .models import StrictModel
 from .role_intelligence import infer_domain_profile
 from .security_routes import record_audit
+from .user_intent import build_career_brain
 
 router = APIRouter(prefix="/api/outreach", tags=["Outreach"])
 Owner = Annotated[int, Depends(require_owner)]
@@ -118,13 +119,16 @@ def _build_scenario_template(
     skills: list[str],
     notice_days: int | None,
     location_str: str,
+    domain_label: str = "Engineering",
+    achievement: str = "",
+    links_line: str = "",
     company: str = "{{Company}}",
     role_title: str = "{{Role}}",
     recipient_name: str = "",
 ) -> dict[str, str]:
     hi = f"Hi {recipient_name}," if recipient_name else "Hello Hiring Team,"
-    top_skills = ", ".join(skills[:5]) or "cloud infrastructure, CI/CD, and production reliability"
-    exp_phrase = f"{years}+ years of experience" if years else "hands-on production experience"
+    top_skills = ", ".join(skills[:5]) or domain_label
+    exp_phrase = f"{years:g}+ years of experience" if isinstance(years, (int, float)) else (f"{years}+ years of experience" if years else "hands-on production experience")
     avail = (
         "available for immediate onboarding (0 days notice)"
         if notice_days == 0
@@ -132,17 +136,19 @@ def _build_scenario_template(
         else "flexible on joining timeline"
     )
     loc_line = f"open to {location_str}" if location_str else "open to Hybrid / Onsite / Remote"
-    sig = f"\n\nBest regards,\n{sender}" if sender else "\n\nBest regards"
+    highlight_line = f"\n• Key Result: {achievement[:160]}" if achievement else ""
+    links_footer = f"\n{links_line}" if links_line else ""
+    sig = f"\n\nBest regards,\n{sender}{links_footer}" if sender else f"\n\nBest regards{links_footer}"
 
     if scenario_id == "recruiter_reply_shortlist":
         return {
             "subject": f"Re: {role_title} Opportunity at {company} — {sender or 'Profile & Availability'}",
             "body": (
                 f"{hi}\n\nThank you for reaching out regarding the {role_title} opportunity at {company}. I am very interested and would love to move forward.\n\n"
-                f"To share a quick snapshot for the hiring team:\n"
-                f"• Experience: {exp_phrase} ({headline or top_skills})\n"
-                f"• Core Stack: {top_skills}\n"
-                f"• Work Mode & Availability: Currently {avail}, {loc_line}\n\n"
+                f"To share a quick snapshot from my résumé:\n"
+                f"• Experience: {exp_phrase} ({headline or domain_label})\n"
+                f"• Core Stack: {top_skills}{highlight_line}\n"
+                f"• Availability: Currently {avail}, {loc_line}\n\n"
                 f"I am available for an introductory or technical discussion this week—please let me know a time window that works best for you.{sig}"
             ),
         }
@@ -150,10 +156,10 @@ def _build_scenario_template(
         return {
             "subject": f"Referral Request: {role_title} at {company}",
             "body": (
-                f"{hi}\n\nI noticed {company} has an opening for {role_title}, and given my background in {top_skills}, I believe I can add immediate value to the engineering team.\n\n"
+                f"{hi}\n\nI noticed {company} has an opening for {role_title}, and given my background in {top_skills}, I believe I can add immediate value to the team.\n\n"
                 f"A quick summary of my profile ({exp_phrase}):\n"
-                f"• {headline or 'Cloud / DevOps & Reliability Engineering'}\n"
-                f"• Production expertise across {top_skills}\n"
+                f"• {headline or domain_label}\n"
+                f"• Production expertise across {top_skills}{highlight_line}\n"
                 f"• Availability: {avail} ({loc_line})\n\n"
                 f"If you are comfortable submitting a referral, I would be happy to share the exact job link and my tailored résumé PDF. Thank you for considering!{sig}"
             ),
@@ -163,8 +169,8 @@ def _build_scenario_template(
             "subject": f"Following Up: {role_title} Application — {company}",
             "body": (
                 f"{hi}\n\nI wanted to follow up briefly on my application for the {role_title} role at {company}.\n\n"
-                f"With {exp_phrase} working across {top_skills}, I remain excited about contributing to your infrastructure and delivery velocity. "
-                f"Please let me know if any additional details or technical work samples would be helpful.{sig}"
+                f"With {exp_phrase} working across {top_skills}, I remain excited about contributing to your engineering goals. "
+                f"Please let me know if any additional details or work samples would be helpful.{sig}"
             ),
         }
     if scenario_id == "post_interview_thank_you":
@@ -172,7 +178,7 @@ def _build_scenario_template(
             "subject": f"Thank You — {role_title} Discussion at {company}",
             "body": (
                 f"{hi}\n\nThank you for taking the time to speak with me about the {role_title} position at {company}. "
-                f"Our conversation reinforced my enthusiasm for the architecture challenges your team is solving.\n\n"
+                f"Our conversation reinforced my enthusiasm for the technical challenges your team is solving.\n\n"
                 f"I'm confident my hands-on track record in {top_skills} aligns well with the roadmap we discussed. Looking forward to the next steps!{sig}"
             ),
         }
@@ -188,10 +194,10 @@ def _build_scenario_template(
             ),
         }
     return {
-        "subject": f"{role_title} at {company} — {exp_phrase} in {skills[0] if skills else 'Cloud & DevOps'}",
+        "subject": f"{role_title} at {company} — {exp_phrase} in {skills[0] if skills else domain_label}",
         "body": (
-            f"{hi}\n\nI am reaching out regarding the {role_title} opening at {company}. I bring {exp_phrase} building and scaling production platforms with {top_skills}.\n\n"
-            f"I have attached/prepared my role-tailored résumé and am {avail} ({loc_line}). I would welcome a quick conversation on how my background fits your team's goals.{sig}"
+            f"{hi}\n\nI am reaching out regarding the {role_title} opening at {company}. I bring {exp_phrase} across {top_skills}.\n\n"
+            f"I have prepared my role-tailored résumé and am {avail} ({loc_line}). I would welcome a quick conversation on how my background fits your team's goals.{sig}"
         ),
     }
 
@@ -203,25 +209,22 @@ def get_prebuilt_templates(
     role_title: str = Query("", max_length=220),
     recipient_name: str = Query("", max_length=160),
 ):
-    """Return personalized, executive-ready recruiter reply, referral, follow-up, and HR stage templates."""
+    """Return personalized, executive-ready recruiter reply, referral, follow-up, and HR stage templates grounded in Career Brain."""
     with connect() as db:
-        profile = db.execute(
-            "SELECT facts FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
-            (owner,),
-        ).fetchone()
-        facts = (profile or {}).get("facts") or []
-        details = db.execute("SELECT * FROM profile_details WHERE owner_id = %s", (owner,)).fetchone() or {}
-        pref_row = db.execute("SELECT settings FROM preferences WHERE owner_id = %s", (owner,)).fetchone()
-        prefs = (pref_row or {}).get("settings") or {}
+        brain = build_career_brain(db, owner)
 
-    skills = [f["value"] for f in facts if f.get("kind") == "skill"]
-    years = next((f["value"] for f in facts if f.get("kind") == "experience_years"), "") or str(details.get("experience_years") or "")
-    sender = details.get("full_name") or next((f["value"] for f in facts if f.get("kind") == "name"), "")
-    headline = details.get("headline") or details.get("current_role_title") or ""
-    notice_days = prefs.get("notice_days")
+    ident = brain["identity"]
+    prefs = brain["prefs"]
+    skills = ident["skills"]
+    years = ident["experience_years"]
+    sender = ident["name"]
+    headline = ident["headline"]
+    notice_days = ident["notice_days"]
     locs = ", ".join((prefs.get("locations") or [])[:3])
+    links = [u for u in (ident.get("portfolio_url"), ident.get("github_url"), ident.get("linkedin_url")) if u]
+    achievement = (ident.get("top_achievements") or [""])[0]
     comp = company.strip() or "your company"
-    role = role_title.strip() or (prefs.get("target_roles") or ["Engineering Role"])[0]
+    role = role_title.strip() or (prefs.get("target_roles") or [ident.get("headline") or "Engineering Role"])[0]
     rendered = []
     for meta in PREBUILT_EMAIL_SCENARIOS:
         draft_text = _build_scenario_template(
@@ -232,6 +235,9 @@ def get_prebuilt_templates(
             skills=skills,
             notice_days=notice_days,
             location_str=locs,
+            domain_label=ident["domain_label"],
+            achievement=achievement,
+            links_line=" · ".join(links[:2]),
             company=comp,
             role_title=role,
             recipient_name=recipient_name.strip(),

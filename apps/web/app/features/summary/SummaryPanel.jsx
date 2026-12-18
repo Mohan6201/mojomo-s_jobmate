@@ -76,6 +76,7 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
   const [opStatus, setOpStatus] = useState('');
   const [autoStatus, setAutoStatus] = useState('');
   const [blockerDrafts, setBlockerDrafts] = useState({});
+  const [decisionDrafts, setDecisionDrafts] = useState({});
   const { busy: opBusy, error: opError, act: opAct } = useAction();
   const { busy: autoBusy, error: autoError, act: autoAct } = useAction();
   const blockersRes = useLiveResource('/api/dry-runs/blockers', {
@@ -142,7 +143,15 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
   }
 
   const profile = summary.profile_snapshot || {};
+  const brain = summary.career_brain || {};
+  const pendingDecisions = Array.isArray(summary.pending_decisions) ? summary.pending_decisions : [];
   const roleProfile = summary.role_profile || {};
+  const actionableBlockers = Array.isArray(blockersRes.data?.actionable_blockers)
+    ? blockersRes.data.actionable_blockers
+    : (blockersRes.items || []).filter((b) => !b.sensitive);
+  const handoffOnly = Array.isArray(blockersRes.data?.handoff_only)
+    ? blockersRes.data.handoff_only
+    : (blockersRes.items || []).filter((b) => b.sensitive);
   const funnel = summary.funnel || {};
   const sources = summary.source_breakdown || [];
   const topMatches = summary.top_matches || [];
@@ -211,6 +220,18 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
               ? `${summary.preferred_match_count ?? 0} role matches and ${summary.skill_match_count ?? 0} skill-aligned openings across ${summary.active_job_count ?? 0} active jobs.`
               : 'Approve your résumé profile and preferences to rank openings against your skills.'}
           </p>
+          {profile.has_profile && (
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+              {profile.resume_filename && <Pill tone="neutral">Résumé: {profile.resume_filename}</Pill>}
+              {brain.primary_cloud && <Pill tone="sky">Primary Cloud: {brain.primary_cloud}</Pill>}
+              <Pill tone="emerald">{profile.skill_count ?? 0} verified skills</Pill>
+              {brain.notice_days != null && (
+                <Pill tone="neutral">
+                  Notice: {brain.notice_days === 0 ? 'Immediate (0d)' : `${brain.notice_days}d`}
+                </Pill>
+              )}
+            </div>
+          )}
           <div className="toolbar">
             <button
               type="button"
@@ -649,85 +670,222 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
         )}
       </GlassCard>
 
-      {Array.isArray(blockersRes.items) && blockersRes.items.length > 0 && (
-        <GlassCard className="mb-5 border-amber-500/35 bg-amber-500/5 p-4" aria-label="Grouped blockers queue">
+      {(pendingDecisions.length > 0 || actionableBlockers.length > 0 || handoffOnly.length > 0) && (
+        <GlassCard className="mb-5 border-amber-500/35 bg-amber-500/5 p-4" aria-label="Career Brain and pending decisions">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-amber-400" />
               <h3 className="text-sm font-bold text-[var(--jm-text)]">
-                What Needs You Now ({blockersRes.items.length} question{blockersRes.items.length > 1 ? 's' : ''} blocking{' '}
-                {blockersRes.data?.paused_runs ?? 0} paused app{(blockersRes.data?.paused_runs ?? 0) === 1 ? '' : 's'})
+                What Needs Your Decision Now ({pendingDecisions.length + actionableBlockers.length})
               </h3>
             </div>
             <button type="button" className="quiet text-xs" onClick={() => openPanel('Dry runs')}>
               Open Review Queue →
             </button>
           </div>
-          <div className="grid gap-3 md:grid-cols-2">
-            {blockersRes.items.slice(0, 4).map((blk) => {
-              const draft = blockerDrafts[blk.question_key] || '';
-              return (
-                <div
-                  key={blk.question_key}
-                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
-                >
-                  <div>
-                    <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                      <Pill tone="amber">
-                        Unblocks {blk.affected_count} app{blk.affected_count > 1 ? 's' : ''}
-                      </Pill>
-                      <span className="text-[11px] text-[var(--jm-muted)]">{blk.companies.slice(0, 3).join(', ')}</span>
+
+          {pendingDecisions.length > 0 && (
+            <div className="mb-3 grid gap-3 md:grid-cols-2">
+              {pendingDecisions.map((dec) => {
+                const draftVal = decisionDrafts[dec.id] || '';
+                return (
+                  <div
+                    key={dec.id}
+                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
+                  >
+                    <div>
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        <Pill tone={dec.priority === 'high' ? 'amber' : 'sky'}>
+                          {dec.priority === 'high' ? 'Résumé Cascade' : '1-Time Setup'}
+                        </Pill>
+                        <span className="text-xs font-bold text-[var(--jm-text)]">{dec.title}</span>
+                      </div>
+                      <p className="text-[11px] text-[var(--jm-muted)]">{dec.prompt}</p>
+                      {Array.isArray(dec.suggested_roles) && dec.suggested_roles.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {dec.suggested_roles.map((r) => (
+                            <Pill key={r} tone="lime">{r}</Pill>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <p className="text-xs font-semibold text-[var(--jm-text)]">{blk.question_label}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {blk.options && blk.options.length > 0 ? (
-                      <select
-                        value={draft}
-                        onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
-                        className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
-                      >
-                        <option value="">Select verified answer…</option>
-                        {blk.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
-                          </option>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {Array.isArray(dec.presets) &&
+                        dec.presets.map((preset) => (
+                          <ActionButton
+                            key={preset.value}
+                            size="sm"
+                            variant="secondary"
+                            loading={autoBusy}
+                            onClick={() =>
+                              autoAct(async () => {
+                                const res = await request('/api/summary/resolve-decision', 'POST', {
+                                  decision_id: dec.id,
+                                  action: 'apply',
+                                  value: preset.value,
+                                });
+                                setAutoStatus(res.detail || 'Saved decision.');
+                                await Promise.all([refresh(), blockersRes.refresh()]);
+                              })
+                            }
+                          >
+                            {preset.label}
+                          </ActionButton>
                         ))}
-                      </select>
-                    ) : (
-                      <input
-                        type="text"
-                        value={draft}
-                        onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
-                        placeholder="Enter reusable verified answer…"
-                        className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
-                      />
-                    )}
-                    <ActionButton
-                      size="sm"
-                      loading={autoBusy}
-                      disabled={!draft.trim()}
-                      onClick={() =>
-                        autoAct(async () => {
-                          setAutoStatus('');
-                          const res = await request('/api/dry-runs/blockers/resolve', 'POST', {
-                            question_label: blk.question_label,
-                            answer: draft.trim(),
-                          });
-                          setAutoStatus(
-                            `Saved "${blk.question_label.slice(0, 36)}…" · updated ${res.updated}, auto-approved ${res.approved} app(s).`
-                          );
-                          await Promise.all([refresh(), blockersRes.refresh()]);
-                        })
-                      }
-                    >
-                      Save &amp; Unblock {blk.affected_count}
-                    </ActionButton>
+                      {dec.id === 'salary_expectation' && (
+                        <>
+                          <input
+                            type="text"
+                            value={draftVal}
+                            onChange={(e) => setDecisionDrafts((p) => ({ ...p, [dec.id]: e.target.value }))}
+                            placeholder="e.g. INR 1600000 or 16 LPA"
+                            className="min-w-[9rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                          />
+                          <ActionButton
+                            size="sm"
+                            loading={autoBusy}
+                            disabled={!draftVal.trim()}
+                            onClick={() =>
+                              autoAct(async () => {
+                                const res = await request('/api/summary/resolve-decision', 'POST', {
+                                  decision_id: dec.id,
+                                  action: 'apply',
+                                  value: draftVal.trim(),
+                                });
+                                setAutoStatus(res.detail || 'Saved expectation.');
+                                await Promise.all([refresh(), blockersRes.refresh()]);
+                              })
+                            }
+                          >
+                            Save
+                          </ActionButton>
+                        </>
+                      )}
+                      {dec.id === 'missing_resume_file' ? (
+                        <ActionButton size="sm" variant="secondary" onClick={() => openPanel('Profile')}>
+                          {dec.action_label || 'Upload in Profile'}
+                        </ActionButton>
+                      ) : !dec.presets ? (
+                        <>
+                          <ActionButton
+                            size="sm"
+                            loading={autoBusy}
+                            onClick={() =>
+                              autoAct(async () => {
+                                const res = await request('/api/summary/resolve-decision', 'POST', {
+                                  decision_id: dec.id,
+                                  action: 'apply',
+                                  value: draftVal,
+                                });
+                                setAutoStatus(res.detail || 'Applied update.');
+                                await Promise.all([refresh(), blockersRes.refresh()]);
+                              })
+                            }
+                          >
+                            {dec.action_label || 'Apply'}
+                          </ActionButton>
+                          {dec.dismiss_label && (
+                            <ActionButton
+                              size="sm"
+                              variant="secondary"
+                              loading={autoBusy}
+                              onClick={() =>
+                                autoAct(async () => {
+                                  const res = await request('/api/summary/resolve-decision', 'POST', {
+                                    decision_id: dec.id,
+                                    action: 'dismiss',
+                                    value: '',
+                                  });
+                                  setAutoStatus(res.detail || 'Dismissed.');
+                                  await refresh();
+                                })
+                              }
+                            >
+                              {dec.dismiss_label}
+                            </ActionButton>
+                          )}
+                        </>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
+
+          {actionableBlockers.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {actionableBlockers.slice(0, 4).map((blk) => {
+                const draft = blockerDrafts[blk.question_key] || '';
+                return (
+                  <div
+                    key={blk.question_key}
+                    className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] p-3"
+                  >
+                    <div>
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        <Pill tone="amber">
+                          Unblocks {blk.affected_count} app{blk.affected_count > 1 ? 's' : ''}
+                        </Pill>
+                        <span className="text-[11px] text-[var(--jm-muted)]">{blk.companies.slice(0, 3).join(', ')}</span>
+                      </div>
+                      <p className="text-xs font-semibold text-[var(--jm-text)]">{blk.question_label}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {blk.options && blk.options.length > 0 ? (
+                        <select
+                          value={draft}
+                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                          className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                        >
+                          <option value="">Select verified answer…</option>
+                          {blk.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={draft}
+                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                          placeholder="Enter reusable verified answer…"
+                          className="min-w-[10rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                        />
+                      )}
+                      <ActionButton
+                        size="sm"
+                        loading={autoBusy}
+                        disabled={!draft.trim()}
+                        onClick={() =>
+                          autoAct(async () => {
+                            setAutoStatus('');
+                            const res = await request('/api/dry-runs/blockers/resolve', 'POST', {
+                              question_label: blk.question_label,
+                              answer: draft.trim(),
+                            });
+                            setAutoStatus(
+                              `Saved "${blk.question_label.slice(0, 36)}…" · updated ${res.updated}, auto-approved ${res.approved} app(s).`
+                            );
+                            await Promise.all([refresh(), blockersRes.refresh()]);
+                          })
+                        }
+                      >
+                        Save &amp; Unblock {blk.affected_count}
+                      </ActionButton>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {handoffOnly.length > 0 && (
+            <p className="mt-2.5 text-[11px] text-[var(--jm-muted)]">
+              {handoffOnly.length} optional EEO / demographic disclosure{handoffOnly.length > 1 ? 's' : ''} ({handoffOnly.slice(0, 3).map((h) => h.question_label).join(', ')}) remain employer-site handoff-only by policy.
+            </p>
+          )}
         </GlassCard>
       )}
 

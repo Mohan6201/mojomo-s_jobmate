@@ -271,8 +271,15 @@ def list_grouped_blockers(owner: Owner):
                 entry["companies"].append(row["company"])
             if not entry["options"] and f.get("options"):
                 entry["options"] = list(f["options"])[:25]
-    ordered = sorted(groups.values(), key=lambda g: (-g["affected_count"], g["question_label"]))
-    return {"blockers": ordered, "paused_runs": len(rows)}
+    ordered = sorted(groups.values(), key=lambda g: (bool(g["sensitive"]), -g["affected_count"], g["question_label"]))
+    actionable = [g for g in ordered if not g["sensitive"]]
+    handoff_only = [g for g in ordered if g["sensitive"]]
+    return {
+        "blockers": ordered,
+        "actionable_blockers": actionable,
+        "handoff_only": handoff_only,
+        "paused_runs": len(rows),
+    }
 
 
 @router.post("/blockers/resolve", dependencies=MUTATION)

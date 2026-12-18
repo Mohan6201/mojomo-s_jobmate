@@ -96,9 +96,13 @@ export default function ProfilePanel({ openPanel }) {
       const applied = await request('/api/profile/apply-resume', 'POST', { resume_id: parsed.id });
       setDetails(applied.details);
       setCompleteness(applied.completeness);
-      setSuggestions(await request('/api/profile/suggestions'));
+      const nextSug = await request('/api/profile/suggestions');
+      setSuggestions(nextSug);
+      setSelectedRoles(nextSug.suggested_roles || []);
+      const domainNote = applied.career_brain?.domain_label ? ` Radar tuned for ${applied.career_brain.domain_label}.` : '';
+      const alignNote = applied.alignment?.needs_alignment ? ' Target role suggestions updated above — review or sync in 1 click.' : '';
       setStatus(
-        `Parsed ${parsed.filename} (${parsed.char_count.toLocaleString()} chars), synced to profile, and re-scored ${applied.evaluated} jobs.`
+        `Parsed ${parsed.filename} (${parsed.char_count.toLocaleString()} chars), synced to profile, and re-scored ${applied.evaluated} jobs.${domainNote}${alignNote}`
       );
     });
   }

@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 
 from .auth import require_owner, require_same_origin
 from .db import connect
-from .matches import current_inputs, rebuild
+from .matches import current_inputs
 from .models import StrictModel
 from .profile_hydration import (
     DATE_ROLE,
@@ -20,7 +20,12 @@ from .profile_hydration import (
     parse_education_lines,
     split_phone,
 )
-from .routes_store import rebuild_routes
+from .user_intent import (
+    auto_calibrate_user_intent,
+    build_career_brain,
+    rebuild_all_for_inputs,
+    trigger_background_sync,
+)
 
 router = APIRouter(prefix="/api", tags=["Structured Profile"])
 Owner = Annotated[int, Depends(require_owner)]
@@ -210,18 +215,9 @@ def upsert_and_sync_profile(db, owner: int, details: dict, resume_id: UUID | Non
            RETURNING id AS revision, resume_id, created_at""",
         (owner, resume_id, Jsonb(facts)),
     ).fetchone()
+    auto_calibrate_user_intent(db, owner)
     inputs = current_inputs(db, owner)
-    evaluated = 0
-    if inputs:
-        cursor = 0
-        while True:
-            page = rebuild(db, inputs, cursor, 500)
-            evaluated += page["evaluated"]
-            if page["last_evaluated_id"]:
-                rebuild_routes(db, owner, inputs, cursor, page["evaluated"], page["last_evaluated_id"])
-            cursor = page["next_after_id"]
-            if cursor is None:
-                break
+    evaluated = rebuild_all_for_inputs(db, owner, inputs, batch_size=500)
     return {"revision": rev["revision"], "evaluated": evaluated}
 
 
@@ -267,6 +263,7 @@ def save_structured_profile(owner: Owner, data: StructuredProfileInput):
         sync_info = upsert_and_sync_profile(db, owner, details, resume_id)
         pref_row = db.execute("SELECT settings FROM preferences WHERE owner_id = %s", (owner,)).fetchone()
         prefs = pref_row["settings"] if pref_row else {}
+    trigger_background_sync(owner, full_rebuild=False)
     return {
         "revision": sync_info["revision"],
         "evaluated": sync_info["evaluated"],
@@ -279,6 +276,10 @@ def save_structured_profile(owner: Owner, data: StructuredProfileInput):
 def apply_resume_to_profile(owner: Owner, payload: ApplyResumeRequest):
     with connect() as db:
         db.execute("SELECT id FROM owner WHERE id = %s FOR UPDATE", (owner,))
+        prev_rev = db.execute(
+            "SELECT resume_id FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
+            (owner,),
+        ).fetchone()
         upload = db.execute(
             "SELECT id, filename, candidates, char_count, extracted_text, uploaded_at FROM resume_uploads WHERE id = %s AND owner_id = %s",
             (payload.resume_id, owner),
@@ -287,9 +288,12 @@ def apply_resume_to_profile(owner: Owner, payload: ApplyResumeRequest):
             raise HTTPException(404, "Résumé upload not found")
         parsed = hydrate_from_facts(upload["candidates"])
         existing = db.execute("SELECT * FROM profile_details WHERE owner_id = %s", (owner,)).fetchone()
+        is_new_resume = bool(prev_rev and prev_rev.get("resume_id") and str(prev_rev["resume_id"]) != str(upload["id"]))
         if existing:
-            # Merge extracted values while preserving manually enriched skills/fields where resume omitted them
-            merged_skills = list(dict.fromkeys([*parsed["skills"], *(existing["skills"] or [])]))
+            # If user uploaded a new résumé version, lead with the newly parsed skills/roles while keeping unique manual extras.
+            merged_skills = list(
+                dict.fromkeys([*parsed["skills"], *(existing["skills"] or [])] if not is_new_resume else [*parsed["skills"], *(existing["skills"] or [])[:25]])
+            )
             details = {
                 "full_name": parsed["full_name"] or existing["full_name"],
                 "phone_country_code": parsed["phone_country_code"] or existing["phone_country_code"],
@@ -314,12 +318,15 @@ def apply_resume_to_profile(owner: Owner, payload: ApplyResumeRequest):
         else:
             details = parsed
         sync_info = upsert_and_sync_profile(db, owner, details, upload["id"])
-        pref_row = db.execute("SELECT settings FROM preferences WHERE owner_id = %s", (owner,)).fetchone()
-        prefs = pref_row["settings"] if pref_row else {}
+        brain = build_career_brain(db, owner)
+        prefs = brain["prefs"]
+    trigger_background_sync(owner, full_rebuild=False)
     return {
         "revision": sync_info["revision"],
         "evaluated": sync_info["evaluated"],
         "resume": upload,
         "details": details,
         "completeness": compute_completeness(details, True, prefs),
+        "career_brain": brain["identity"],
+        "alignment": brain["alignment"],
     }

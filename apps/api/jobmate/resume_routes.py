@@ -7,10 +7,11 @@ from psycopg.types.json import Jsonb
 
 from .auth import require_owner, require_same_origin
 from .db import connect
-from .matches import current_inputs, rebuild
+from .matches import current_inputs
 from .models import Preferences, StrictModel
-from .routes_store import rebuild_routes
+from .role_intelligence import infer_roles_from_resume_text
 from .scoring import score_job, tokens
+from .user_intent import rebuild_all_for_inputs, trigger_background_sync
 
 router = APIRouter(prefix="/api", tags=["Profile & Résumé"])
 Owner = Annotated[int, Depends(require_owner)]
@@ -30,19 +31,8 @@ class RoleSyncInput(StrictModel):
     )
 
 
-def infer_roles_from_facts(facts: list[dict]) -> list[str]:
-    found = []
-    seen = set()
-    for fact in facts:
-        if fact.get("kind") not in {"experience", "education"}:
-            continue
-        for match in ROLE_LINE.finditer(fact.get("value", "")):
-            title = " ".join(match[0].split())
-            key = title.casefold()
-            if key not in seen:
-                seen.add(key)
-                found.append(title)
-    return found[:12]
+def infer_roles_from_facts(facts: list[dict], resume_text: str = "", headline: str = "") -> list[str]:
+    return infer_roles_from_resume_text(resume_text, facts, headline)
 
 
 @router.get("/jobs/{job_id}/tailor-resume")
@@ -138,7 +128,16 @@ def profile_suggestions(owner: Owner):
         if not inputs:
             return {"suggested_roles": [], "current_roles": [], "skill_count": 0}
         _, facts, prefs, _ = inputs
-    inferred = infer_roles_from_facts(facts)
+        ru = db.execute(
+            "SELECT extracted_text FROM resume_uploads WHERE owner_id = %s ORDER BY uploaded_at DESC LIMIT 1",
+            (owner,),
+        ).fetchone()
+        det = db.execute("SELECT headline FROM profile_details WHERE owner_id = %s", (owner,)).fetchone()
+    inferred = infer_roles_from_facts(
+        facts,
+        resume_text=str((ru or {}).get("extracted_text") or ""),
+        headline=str((det or {}).get("headline") or ""),
+    )
     current = prefs.get("target_roles", [])
     current_lower = {r.casefold() for r in current}
     new_suggestions = [role for role in inferred if role.casefold() not in current_lower]
@@ -169,15 +168,6 @@ def sync_profile_to_preferences(owner: Owner, data: RoleSyncInput):
             (owner, Jsonb(updated.model_dump(mode="json"))),
         )
         inputs = current_inputs(db, owner)
-        rebuilt = 0
-        if inputs:
-            cursor = 0
-            while True:
-                page = rebuild(db, inputs, cursor, 500)
-                rebuilt += page["evaluated"]
-                if page["last_evaluated_id"]:
-                    rebuild_routes(db, owner, inputs, cursor, page["evaluated"], page["last_evaluated_id"])
-                cursor = page["next_after_id"]
-                if cursor is None:
-                    break
+        rebuilt = rebuild_all_for_inputs(db, owner, inputs, batch_size=500)
+    trigger_background_sync(owner, full_rebuild=False)
     return {"target_roles": existing, "evaluated": rebuilt}

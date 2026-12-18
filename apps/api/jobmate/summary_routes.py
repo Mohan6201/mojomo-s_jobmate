@@ -1,17 +1,27 @@
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends
+from pydantic import StringConstraints
 
-from .auth import require_owner
+from .auth import require_owner, require_same_origin
 from .db import connect
 from .dry_run_plan import compute_run_progress
 from .matches import current_inputs
+from .models import StrictModel
 from .role_intelligence import infer_domain_profile
 from .routing import REVISION
 from .scoring import ALGORITHM, score_job
+from .user_intent import build_career_brain, pending_decisions_for_owner, resolve_owner_decision
 
 router = APIRouter(prefix="/api", tags=["Workspace"])
+MUTATION = [Depends(require_same_origin)]
+
+
+class DecisionResolveIn(StrictModel):
+    decision_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    action: Literal["apply", "dismiss"] = "apply"
+    value: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = ""
 
 
 def _autopilot_live_snapshot(db, owner: int, inputs, prefs: dict, as_of) -> dict:
@@ -383,6 +393,8 @@ def read_summary(owner: Annotated[int, Depends(require_owner)]):
             },
         ).fetchone()
         summary["autopilot_live"] = _autopilot_live_snapshot(db, owner, inputs, prefs, summary["as_of"])
+        brain = build_career_brain(db, owner)
+        decisions = pending_decisions_for_owner(db, owner, brain=brain)
 
     for job in summary["recent_listings"]:
         has_score = job.pop("has_score")
@@ -393,8 +405,11 @@ def read_summary(owner: Annotated[int, Depends(require_owner)]):
     name = next((f["value"] for f in facts if f["kind"] == "name"), None)
     skills = [f["value"] for f in facts if f["kind"] == "skill"]
     years = next((f["value"] for f in facts if f["kind"] == "experience_years"), None)
+    ident = brain["identity"]
     domain_profile = infer_domain_profile(prefs.get("target_roles"), details.get("headline", ""), skills)
     summary["role_profile"] = domain_profile
+    summary["career_brain"] = ident
+    summary["pending_decisions"] = decisions
     summary["source_breakdown"] = source_counts
     summary["funnel"] = {
         "active_jobs": summary["active_job_count"],
@@ -407,12 +422,19 @@ def read_summary(owner: Annotated[int, Depends(require_owner)]):
     summary["profile_snapshot"] = {
         "has_profile": bool(inputs),
         "revision": revision,
-        "name": name,
-        "experience_years": years,
-        "skill_count": len(skills),
+        "name": name or ident.get("name"),
+        "experience_years": years or ident.get("experience_years"),
+        "skill_count": ident.get("skill_count") or len(skills),
         "target_roles": prefs.get("target_roles", []),
         "locations": prefs.get("locations", []),
         "work_modes": prefs.get("work_modes", []),
-        "resume_filename": summary.pop("resume_filename", None),
+        "resume_filename": summary.pop("resume_filename", None) or ident.get("resume_filename"),
     }
     return summary
+
+
+@router.post("/summary/resolve-decision", dependencies=MUTATION)
+def resolve_summary_decision(owner: Annotated[int, Depends(require_owner)], data: DecisionResolveIn):
+    with connect() as db:
+        result = resolve_owner_decision(db, owner, data.decision_id, action=data.action, value=data.value)
+    return result

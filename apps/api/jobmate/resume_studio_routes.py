@@ -16,7 +16,8 @@ from .matches import current_inputs
 from .models import StrictModel
 from .profile_routes import load_effective_details
 from .resume_pdf import RESUME_TEMPLATES, build_tailored_pdf, render_resume_preview_pages
-from .scoring import SKILLS as SCORING_SKILLS, phrase as score_phrase, score_job, tokens as score_tokens
+from .role_intelligence import benchmark_examples_for_domain, infer_domain_profile
+from .scoring import ALGORITHM, SKILLS as SCORING_SKILLS, phrase as score_phrase, score_job, tokens as score_tokens
 from .security_routes import record_audit
 
 router = APIRouter(prefix="/api/resume-studio", tags=["ATS Resume Studio"])
@@ -178,7 +179,7 @@ def _draft_from_db(db, owner_id: int, owner_email: str) -> dict[str, Any]:
         "headline": details.get("headline") or details.get("current_role_title") or ((prefs.get("target_roles") or [""])[0]),
         "email": details.get("email") or owner_email,
         "phone": phone,
-        "location": locs[0] if locs else "Chennai, India",
+        "location": details.get("location") or (locs[0] if locs else "Chennai, India"),
         "linkedin_url": details.get("linkedin_url") or next((u for u in fact_links if "linkedin.com" in u.lower()), ""),
         "github_url": details.get("github_url") or next((u for u in fact_links if "github.com" in u.lower()), ""),
         "summary": "",
@@ -448,6 +449,11 @@ def analyze_ats_resume(
                 improved = f"{improved.rstrip('.')} reducing manual effort/latency by [add: X%] across [add: N] environments."
             ai_rewrites.append({"original": b, "improved": improved, "focus": "Action Verb + Impact Slot"})
 
+    domain_profile = infer_domain_profile(
+        [],
+        str(draft.get("headline") or ""),
+        [str(s) for s in (draft.get("skills") or [])],
+    )
     return {
         "total_score": total_score,
         "word_count": word_count,
@@ -466,7 +472,7 @@ def analyze_ats_resume(
         "matched_keywords": matched_top,
         "missing_keywords": missing_top,
         "suggestions": suggestions,
-        "realtime_examples": REALTIME_BENCHMARK_EXAMPLES,
+        "realtime_examples": benchmark_examples_for_domain(domain_profile["domain_key"]),
         "bullet_rewrites": ai_rewrites,
     }
 
@@ -591,11 +597,12 @@ def read_studio_state(owner: Owner):
                 """SELECT j.id AS job_id, j.company, j.title, m.score
                    FROM job_matches m
                    JOIN matchable_jobs j ON j.id = m.job_id AND j.signature = m.job_signature
-                   WHERE m.profile_revision_id = %s AND m.preferences_hash = %s
+                   WHERE m.profile_revision_id = %s AND m.preferences_hash = %s AND m.algorithm = %s
                    ORDER BY (COALESCE(m.components #> '{title,evidence,matched_roles}', '[]'::jsonb) <> '[]'::jsonb) DESC,
+                            (m.blockers = '[]'::jsonb) DESC,
                             m.score DESC NULLS LAST
                    LIMIT 25""",
-                (rev, digest),
+                (rev, digest, ALGORITHM),
             ).fetchall()
     return {
         "draft": draft,
@@ -627,11 +634,12 @@ def score_resume_endpoint(owner: Owner, data: AnalyzeResumeIn):
                     """SELECT j.company, j.title, j.description
                        FROM job_matches m
                        JOIN matchable_jobs j ON j.id = m.job_id AND j.signature = m.job_signature
-                       WHERE m.profile_revision_id = %s AND m.preferences_hash = %s
+                       WHERE m.profile_revision_id = %s AND m.preferences_hash = %s AND m.algorithm = %s
                        ORDER BY (COALESCE(m.components #> '{title,evidence,matched_roles}', '[]'::jsonb) <> '[]'::jsonb) DESC,
+                                (m.blockers = '[]'::jsonb) DESC,
                                 m.score DESC NULLS LAST
                        LIMIT 35""",
-                    (rev, digest),
+                    (rev, digest, ALGORITHM),
                 ).fetchall()
         llm_cfg = resolve_llm_config(db, owner)
 
