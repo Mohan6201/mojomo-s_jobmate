@@ -10,7 +10,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from .db import connect
-from .dry_run_plan import is_autopilot_eligible, propose
+from .dry_run_plan import is_autopilot_eligible, propose, validate_run_preferences
 from .locations import countries_of, location_key
 from .matches import current_inputs, rebuild, rebuild_unscored
 from .models import Preferences
@@ -21,9 +21,10 @@ from .role_intelligence import (
     infer_domain_profile,
     infer_roles_from_resume_text,
     recommended_packs_for_user,
+    render_outreach_draft_content,
 )
 from .routes_store import rebuild_routes
-from .scoring import ALGORITHM, CANONICAL_CATEGORIES, infer_preferred_clouds, phrase
+from .scoring import ALGORITHM, CANONICAL_CATEGORIES, infer_preferred_clouds, phrase, score_job
 
 LOG = logging.getLogger("jobmate.user_intent")
 
@@ -570,16 +571,73 @@ def record_implicit_interest(db, owner_id: int, job_id: int) -> None:
         pass
 
 
+def ensure_outreach_draft_for_job(
+    db,
+    owner_id: int,
+    job_id: int | None,
+    *,
+    company: str,
+    role_title: str,
+    application_id=None,
+    brain: dict[str, Any] | None = None,
+) -> bool:
+    """Create a Career-Brain-grounded outreach/follow-up draft once when an application is approved or submitted."""
+    try:
+        if job_id is not None and db.execute(
+            "SELECT 1 FROM outreach_drafts WHERE owner_id = %s AND job_id = %s LIMIT 1",
+            (owner_id, job_id),
+        ).fetchone():
+            return False
+        if db.execute(
+            "SELECT 1 FROM outreach_drafts WHERE owner_id = %s AND lower(company) = lower(%s) AND lower(role_title) = lower(%s) LIMIT 1",
+            (owner_id, company, role_title),
+        ).fetchone():
+            return False
+
+        b = brain or build_career_brain(db, owner_id)
+        ident = b["identity"]
+        prefs = b["prefs"]
+        locs = ", ".join((prefs.get("locations") or [])[:3])
+        links = [u for u in (ident.get("portfolio_url"), ident.get("github_url"), ident.get("linkedin_url")) if u]
+        rendered = render_outreach_draft_content(
+            "cold_recruiter_direct",
+            sender=ident.get("name") or "",
+            headline=ident.get("headline") or "",
+            years=ident.get("experience_years"),
+            skills=ident.get("skills") or [],
+            notice_days=ident.get("notice_days"),
+            location_str=locs,
+            domain_label=ident.get("domain_label") or "Engineering",
+            achievement=(ident.get("top_achievements") or [""])[0],
+            links_line=" · ".join(links[:2]),
+            company=company,
+            role_title=role_title,
+        )
+        db.execute(
+            """INSERT INTO outreach_drafts
+                   (owner_id, job_id, application_id, company, role_title, recipient_name,
+                    recipient_channel, tone, subject, body, status)
+               VALUES (%s, %s, %s, %s, %s, '', 'email', 'formal', %s, %s, 'draft')""",
+            (owner_id, job_id, application_id, company[:220], role_title[:220], rendered["subject"][:220], rendered["body"][:4000]),
+        )
+        return True
+    except Exception:
+        return False
+
+
 def recheck_paused_runs_for_owner(owner_id: int) -> dict[str, int] | None:
-    """Re-evaluate all paused dry runs for an owner without HTTP/FastAPI coupling so workers can call it too."""
+    """Re-evaluate failed transient runs, stale paused mismatches, paused forms, and outreach follow-up generation."""
     resolved_runs = 0
     promoted_runs = 0
+    retried_runs = 0
+    closed_stale = 0
     with connect() as db:
         inputs = current_inputs(db, owner_id)
         if not inputs:
             return None
         revision, facts, prefs, digest = inputs
         details = load_effective_details(db, owner_id, facts)
+        brain = build_career_brain(db, owner_id)
         saved_rows = db.execute(
             "SELECT question_key, answer FROM owner_saved_answers WHERE owner_id = %s",
             (owner_id,),
@@ -593,15 +651,85 @@ def recheck_paused_runs_for_owner(owner_id: int) -> dict[str, int] | None:
             (owner_id,),
         ).fetchone() or {}
         auto_mode = prefs.get("automation_mode", "review")
-        paused_rows = db.execute(
-            """SELECT r.id, r.fields, r.answers, r.state, r.reason, j.company, j.title, j.locations
+
+        # 1. Auto-requeue failed runs caused by resolved runtime deps or stale signature/revision holds when job still fits.
+        failed_transient = db.execute(
+            """SELECT r.id, r.job_id, j.company, j.title, j.locations, j.workplace,
+                      mj.signature AS live_sig, m.score, m.coverage, m.blockers, m.components
                FROM application_dry_runs r
                JOIN jobs j ON j.id = r.job_id
+               JOIN matchable_jobs mj ON mj.id = j.id
+               LEFT JOIN job_matches m
+                 ON m.job_id = j.id AND m.profile_revision_id = %s AND m.preferences_hash = %s AND m.algorithm = %s
+               WHERE r.owner_id = %s AND r.state = 'failed'
+                 AND (
+                     COALESCE(r.diagnostics->>'error_type', '') = 'ModuleNotFoundError'
+                     OR r.reason = 'The approved profile or preferences changed before inspection.'
+                 )
+               FOR UPDATE OF r""",
+            (revision, digest, ALGORITHM, owner_id),
+        ).fetchall()
+        for f_run in failed_transient:
+            if f_run.get("score") is not None:
+                val = validate_run_preferences(job=f_run, scored=f_run, prefs=prefs, enforce_cap=False)
+                if not val["passed"]:
+                    continue
+            db.execute(
+                """UPDATE application_dry_runs
+                   SET state = 'queued',
+                       profile_revision_id = %s,
+                       preferences_hash = %s,
+                       job_signature = %s,
+                       reason = 'Re-queued with synced profile after recovery',
+                       diagnostics = '{}'::jsonb, lease_token = NULL, lease_expires_at = NULL, updated_at = now(),
+                       audit = audit || jsonb_build_array(jsonb_build_object('event', 'queued', 'detail', 'Recovered with latest profile & runtime deps', 'at', now()))
+                   WHERE id = %s""",
+                (revision, digest, f_run["live_sig"], f_run["id"]),
+            )
+            retried_runs += 1
+
+        paused_rows = db.execute(
+            """SELECT r.id, r.job_id, r.fields, r.answers, r.state, r.reason,
+                      j.company, j.title, j.locations, j.workplace, j.description,
+                      (mj.id IS NOT NULL) AS is_active,
+                      m.score, m.coverage, m.blockers, m.components
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               LEFT JOIN matchable_jobs mj ON mj.id = j.id
+               LEFT JOIN job_matches m
+                 ON m.job_id = j.id AND m.profile_revision_id = %s AND m.preferences_hash = %s AND m.algorithm = %s
                WHERE r.owner_id = %s AND r.state = 'needs_approval'
                FOR UPDATE OF r""",
-            (owner_id,),
+            (revision, digest, ALGORITHM, owner_id),
         ).fetchall()
+        hard_blockers = {
+            "location_or_work_mode_conflict",
+            "seniority_mismatch",
+            "category_mismatch",
+            "cloud_provider_mismatch",
+            "explicit_us_sponsorship_conflict",
+            "avoid_keyword_conflict",
+        }
         for run in paused_rows:
+            scored_eval = run if run.get("score") is not None else score_job(facts, prefs, run)
+            val = validate_run_preferences(job=run, scored=scored_eval, prefs=prefs, enforce_cap=False)
+            role_check_passed = next((c["passed"] for c in val["checks"] if c["key"] == "role_fit"), True)
+            job_blockers = set(scored_eval.get("blockers") or [])
+            if (not run.get("is_active")) or not role_check_passed or (job_blockers & hard_blockers):
+                close_reason = (
+                    "Closed automatically: Listing expired or removed from employer board"
+                    if not run.get("is_active")
+                    else f"Closed automatically: {val['summary']}"
+                )[:240]
+                db.execute(
+                    """UPDATE application_dry_runs
+                       SET state = 'rejected', reason = %s, review_version = review_version + 1, updated_at = now(),
+                           audit = audit || jsonb_build_array(jsonb_build_object('event', 'rejected', 'detail', %s::text, 'at', now()))
+                       WHERE id = %s""",
+                    (close_reason, close_reason[:180], run["id"]),
+                )
+                closed_stale += 1
+                continue
             fields = list(run["fields"] or [])
             if not fields:
                 continue
@@ -654,7 +782,22 @@ def recheck_paused_runs_for_owner(owner_id: int) -> dict[str, int] | None:
                 resolved_runs += 1
                 if next_state == "approved":
                     promoted_runs += 1
-    return {"checked": len(paused_rows), "updated": resolved_runs, "approved": promoted_runs}
+                    ensure_outreach_draft_for_job(db, owner_id, run["job_id"], company=run["company"], role_title=run["title"], brain=brain)
+
+        # Ensure existing approved / applied runs also get a starter follow-up outreach draft if missing.
+        for app_row in db.execute(
+            """SELECT r.job_id, j.company, j.title
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               WHERE r.owner_id = %s AND r.state = 'approved'
+               ORDER BY r.updated_at DESC LIMIT 10""",
+            (owner_id,),
+        ).fetchall():
+            ensure_outreach_draft_for_job(
+                db, owner_id, app_row["job_id"],
+                company=app_row["company"], role_title=app_row["title"], brain=brain,
+            )
+    return {"checked": len(paused_rows), "updated": resolved_runs, "approved": promoted_runs, "retried": retried_runs, "closed_stale": closed_stale}
 
 
 def sync_owner_pipeline_background(owner_id: int, *, full_rebuild: bool = False) -> dict[str, Any]:

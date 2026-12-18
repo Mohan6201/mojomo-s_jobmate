@@ -250,11 +250,14 @@ def list_grouped_blockers(owner: Owner):
         missing = find_missing_required_fields(row.get("fields"), row.get("answers"))
         seen_in_run: set[str] = set()
         for f in missing:
+            fid = str(f.get("id") or "")
             label = (f.get("label") or "").strip()
             qkey = normalize_question_key(label)
             if len(qkey) < 2 or qkey in seen_in_run:
                 continue
             seen_in_run.add(qkey)
+            draft_val = str((row.get("answers") or {}).get(fid) or f.get("proposal") or "").strip()
+            needs_ai = bool(f.get("source") == "ai_copilot")
             entry = groups.setdefault(qkey, {
                 "question_key": qkey,
                 "question_label": label[:220],
@@ -264,6 +267,8 @@ def list_grouped_blockers(owner: Owner):
                 "affected_count": 0,
                 "run_ids": [],
                 "companies": [],
+                "suggested_answer": draft_val[:1200],
+                "needs_ai_review": needs_ai,
             })
             entry["affected_count"] += 1
             entry["run_ids"].append(str(row["id"]))
@@ -271,6 +276,10 @@ def list_grouped_blockers(owner: Owner):
                 entry["companies"].append(row["company"])
             if not entry["options"] and f.get("options"):
                 entry["options"] = list(f["options"])[:25]
+            if not entry["suggested_answer"] and draft_val:
+                entry["suggested_answer"] = draft_val[:1200]
+            if needs_ai:
+                entry["needs_ai_review"] = True
     ordered = sorted(groups.values(), key=lambda g: (bool(g["sensitive"]), -g["affected_count"], g["question_label"]))
     actionable = [g for g in ordered if not g["sensitive"]]
     handoff_only = [g for g in ordered if g["sensitive"]]

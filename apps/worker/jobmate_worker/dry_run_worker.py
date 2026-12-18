@@ -455,6 +455,15 @@ def finish(run, result=None, reason=None, auto_mode="review", *, preflight=None,
                        ON CONFLICT (run_id, kind) DO UPDATE SET image = excluded.image""",
                     [(run["id"], kind, image) for kind, image in artifacts.items()],
                 )
+        if updated.rowcount and state == "approved":
+            from jobmate.user_intent import ensure_outreach_draft_for_job
+            job_meta = db.execute("SELECT owner_id, job_id FROM application_dry_runs WHERE id = %s", (run["id"],)).fetchone()
+            j_row = db.execute("SELECT company, title FROM jobs WHERE id = %s", (job_meta["job_id"],)).fetchone() if job_meta else None
+            if job_meta and j_row:
+                ensure_outreach_draft_for_job(
+                    db, job_meta["owner_id"], job_meta["job_id"],
+                    company=j_row["company"], role_title=j_row["title"],
+                )
 
 
 def autopilot_enqueue(limit: int = 2) -> int:

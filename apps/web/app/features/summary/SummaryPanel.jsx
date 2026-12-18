@@ -161,6 +161,7 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
   const isAutopilot = mode === 'autopilot';
   const workers = autopilot.workers || [];
   const pipelineRuns = autopilot.pipeline_runs || [];
+  const readyToSubmit = pipelineRuns.filter((r) => r.state === 'approved' && r.tracked_state !== 'applied');
   const skippedDiagnostics = autopilot.skipped_diagnostics || [];
   const backgroundFeed = autopilot.background_feed || [];
   const runCounts = autopilot.dry_run_counts || {};
@@ -632,6 +633,43 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           </div>
         </div>
 
+        {readyToSubmit.length > 0 && (
+          <div className="mt-3 rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-[var(--jm-text)]">
+                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                <span>Ready for Final Submit ({readyToSubmit.length} verified &amp; pre-filled)</span>
+              </div>
+              <button type="button" className="quiet text-xs" onClick={() => openPanel('Outreach')}>
+                Open Auto-Drafted Outreach →
+              </button>
+            </div>
+            <div className="grid gap-2 md:grid-cols-2">
+              {readyToSubmit.slice(0, 4).map((run) => (
+                <div
+                  key={`ready-${run.id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-surface)] px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-[var(--jm-text)]">{run.title}</div>
+                    <div className="text-[11px] text-[var(--jm-muted)]">
+                      {run.company} · <span className="uppercase">{run.ats_type}</span> · {run.fillable_answered}/{run.fillable_total} ready
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <ActionButton
+                      size="sm"
+                      onClick={() => (openWatch ? openWatch(run.id) : openPanel('Dry runs', { runId: run.id }))}
+                    >
+                      Watch &amp; Submit
+                    </ActionButton>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {skippedDiagnostics.length > 0 && (
           <details className="mt-3 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-3.5 py-2 text-xs">
             <summary className="cursor-pointer font-semibold text-[var(--jm-text)]">
@@ -816,7 +854,8 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
           {actionableBlockers.length > 0 && (
             <div className="grid gap-3 md:grid-cols-2">
               {actionableBlockers.slice(0, 4).map((blk) => {
-                const draft = blockerDrafts[blk.question_key] || '';
+                const draft = blockerDrafts[blk.question_key] ?? blk.suggested_answer ?? '';
+                const useTextarea = blk.type === 'textarea' || draft.length > 90;
                 return (
                   <div
                     key={blk.question_key}
@@ -827,6 +866,7 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                         <Pill tone="amber">
                           Unblocks {blk.affected_count} app{blk.affected_count > 1 ? 's' : ''}
                         </Pill>
+                        {blk.needs_ai_review && <Pill tone="sky">AI Draft Ready — Review</Pill>}
                         <span className="text-[11px] text-[var(--jm-muted)]">{blk.companies.slice(0, 3).join(', ')}</span>
                       </div>
                       <p className="text-xs font-semibold text-[var(--jm-text)]">{blk.question_label}</p>
@@ -845,6 +885,14 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                             </option>
                           ))}
                         </select>
+                      ) : useTextarea ? (
+                        <textarea
+                          rows={3}
+                          value={draft}
+                          onChange={(e) => setBlockerDrafts((p) => ({ ...p, [blk.question_key]: e.target.value }))}
+                          placeholder="Review or refine verified reusable answer…"
+                          className="min-w-[12rem] flex-1 rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                        />
                       ) : (
                         <input
                           type="text"
@@ -872,7 +920,7 @@ export default function SummaryPanel({ openPanel, openWatch, watchRefreshKey }) 
                           })
                         }
                       >
-                        Save &amp; Unblock {blk.affected_count}
+                        {blk.needs_ai_review ? 'Approve & Unblock' : 'Save & Unblock'} {blk.affected_count}
                       </ActionButton>
                     </div>
                   </div>

@@ -379,3 +379,99 @@ def infer_roles_from_resume_text(
                 _add_candidate(part)
 
     return found[:10]
+
+
+def render_outreach_draft_content(
+    scenario_id: str,
+    *,
+    sender: str,
+    headline: str,
+    years: Any,
+    skills: list[str],
+    notice_days: int | None,
+    location_str: str,
+    domain_label: str = "Engineering",
+    achievement: str = "",
+    links_line: str = "",
+    company: str = "{{Company}}",
+    role_title: str = "{{Role}}",
+    recipient_name: str = "",
+) -> dict[str, str]:
+    hi = f"Hi {recipient_name}," if recipient_name else "Hello Hiring Team,"
+    top_skills = ", ".join(skills[:5]) or domain_label
+    exp_phrase = (
+        f"{years:g}+ years of experience"
+        if isinstance(years, (int, float))
+        else (f"{years}+ years of experience" if years else "hands-on production experience")
+    )
+    avail = (
+        "available for immediate onboarding (0 days notice)"
+        if notice_days == 0
+        else f"on a {notice_days}-day notice period" if notice_days is not None
+        else "flexible on joining timeline"
+    )
+    loc_line = f"open to {location_str}" if location_str else "open to Hybrid / Onsite / Remote"
+    highlight_line = f"\n• Key Result: {achievement[:160]}" if achievement else ""
+    links_footer = f"\n{links_line}" if links_line else ""
+    sig = f"\n\nBest regards,\n{sender}{links_footer}" if sender else f"\n\nBest regards{links_footer}"
+
+    if scenario_id == "recruiter_reply_shortlist":
+        return {
+            "subject": f"Re: {role_title} Opportunity at {company} — {sender or 'Profile & Availability'}",
+            "body": (
+                f"{hi}\n\nThank you for reaching out regarding the {role_title} opportunity at {company}. I am very interested and would love to move forward.\n\n"
+                f"To share a quick snapshot from my résumé:\n"
+                f"• Experience: {exp_phrase} ({headline or domain_label})\n"
+                f"• Core Stack: {top_skills}{highlight_line}\n"
+                f"• Availability: Currently {avail}, {loc_line}\n\n"
+                f"I am available for an introductory or technical discussion this week—please let me know a time window that works best for you.{sig}"
+            ),
+        }
+    if scenario_id == "referral_request_warm":
+        return {
+            "subject": f"Referral Request: {role_title} at {company}",
+            "body": (
+                f"{hi}\n\nI noticed {company} has an opening for {role_title}, and given my background in {top_skills}, I believe I can add immediate value to the team.\n\n"
+                f"A quick summary of my profile ({exp_phrase}):\n"
+                f"• {headline or domain_label}\n"
+                f"• Production expertise across {top_skills}{highlight_line}\n"
+                f"• Availability: {avail} ({loc_line})\n\n"
+                f"If you are comfortable submitting a referral, I would be happy to share the exact job link and my tailored résumé PDF. Thank you for considering!{sig}"
+            ),
+        }
+    if scenario_id == "follow_up_72h":
+        return {
+            "subject": f"Following Up: {role_title} Application — {company}",
+            "body": (
+                f"{hi}\n\nI wanted to follow up briefly on my application for the {role_title} role at {company}.\n\n"
+                f"With {exp_phrase} working across {top_skills}, I remain excited about contributing to your engineering goals. "
+                f"Please let me know if any additional details or work samples would be helpful.{sig}"
+            ),
+        }
+    if scenario_id == "post_interview_thank_you":
+        return {
+            "subject": f"Thank You — {role_title} Discussion at {company}",
+            "body": (
+                f"{hi}\n\nThank you for taking the time to speak with me about the {role_title} position at {company}. "
+                f"Our conversation reinforced my enthusiasm for the technical challenges your team is solving.\n\n"
+                f"I'm confident my hands-on track record in {top_skills} aligns well with the roadmap we discussed. Looking forward to the next steps!{sig}"
+            ),
+        }
+    if scenario_id == "notice_ctc_clarification":
+        return {
+            "subject": f"Availability & Preferences — {role_title} at {company}",
+            "body": (
+                f"{hi}\n\nThank you for the update on the {role_title} process at {company}. Here are my logistics details for HR coordination:\n"
+                f"• Joining Timeline: {avail}\n"
+                f"• Work Mode Preference: {loc_line}\n"
+                f"• Compensation: Open to standard market range aligned with {company}'s band for this level\n\n"
+                f"Happy to share any supporting documents whenever needed.{sig}"
+            ),
+        }
+    return {
+        "subject": f"{role_title} at {company} — {exp_phrase} in {skills[0] if skills else domain_label}",
+        "body": (
+            f"{hi}\n\nI am reaching out regarding the {role_title} opening at {company}. I bring {exp_phrase} across {top_skills}.{highlight_line}\n\n"
+            f"I have prepared my role-tailored résumé and am {avail} ({loc_line}). I would welcome a quick conversation on how my background fits your team's goals.{sig}"
+        ),
+    }
