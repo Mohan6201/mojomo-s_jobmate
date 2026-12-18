@@ -14,7 +14,7 @@ from psycopg.rows import dict_row
 from redis import Redis
 from redis.exceptions import RedisError
 
-from .sources import Board, InvalidFeed, fetch, grouping_key
+from .sources import Board, InvalidFeed, classify_posting_taxonomy, fetch, grouping_key
 
 SCHEDULE = "jobmate:boards:due"
 REFRESH = 6 * 3600
@@ -86,17 +86,22 @@ def save_snapshot(board, postings):
     with connect() as db:
         for item in postings:
             posting_company = (item.company or board.company)[:200]
+            tax = classify_posting_taxonomy(item.title, item.description)
             row = db.execute(
                 """INSERT INTO jobs (apply_url, company, title, company_title_hash, locations,
-                                     workplace, description, ats_type)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                     workplace, description, ats_type, category, seniority)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                    ON CONFLICT (apply_url) DO UPDATE SET title = excluded.title,
                     company = excluded.company, company_title_hash = excluded.company_title_hash,
                     locations = excluded.locations, workplace = excluded.workplace,
-                    description = excluded.description, last_seen_at = now()
+                    description = excluded.description,
+                    category = COALESCE(excluded.category, jobs.category),
+                    seniority = COALESCE(excluded.seniority, jobs.seniority),
+                    last_seen_at = now()
                    RETURNING id""",
                 (item.apply_url, posting_company, item.title, grouping_key(posting_company, item.title),
-                 list(item.locations), item.workplace, item.description, board.source),
+                 list(item.locations), item.workplace, item.description, board.source,
+                 tax["category"], tax["seniority"]),
             ).fetchone()
             db.execute(
                 """INSERT INTO job_observations

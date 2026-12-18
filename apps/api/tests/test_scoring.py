@@ -1,6 +1,6 @@
 import unittest
 
-from jobmate.scoring import score_job
+from jobmate.scoring import classify_job_taxonomy, score_job
 
 
 def job(description, title="Senior DevOps Engineer", locations=("Chennai, India",), workplace="hybrid"):
@@ -189,3 +189,33 @@ class ScoringTests(unittest.TestCase):
         result = score_job(profile, {"target_roles": ["DevOps Engineer"]}, job("Looking for K8s, IaC, Continuous Integration, and GH Actions.", workplace="remote", locations=("India",)))
         matched = set(result["components"]["skills"]["evidence"]["matched_approved"])
         self.assertEqual(matched, {"Kubernetes", "Terraform", "CI/CD", "GitHub Actions"})
+
+    def test_job_taxonomy_classification_and_user_intent_filters(self):
+        self.assertEqual(
+            classify_job_taxonomy("Staff Site Reliability Engineer", "AWS, Kubernetes, Terraform"),
+            {"category": "Cloud / DevOps / SRE", "seniority": "staff"},
+        )
+        self.assertEqual(
+            classify_job_taxonomy("Senior Machine Learning Engineer", "PyTorch LLM"),
+            {"category": "Data / AI / ML", "seniority": "senior"},
+        )
+        self.assertEqual(
+            classify_job_taxonomy("Frontend React Engineer", "TypeScript Next.js"),
+            {"category": "Frontend / Design", "seniority": "mid"},
+        )
+        intent_prefs = {
+            "target_roles": ["DevOps Engineer"],
+            "target_seniorities": ["mid", "senior"],
+            "target_categories": ["Cloud / DevOps / SRE"],
+            "must_have_skills": ["Terraform"],
+            "avoid_keywords": ["Mainframe"],
+        }
+        profile = [fact("skill", "AWS"), fact("skill", "Kubernetes"), fact("skill", "Terraform")]
+        good = score_job(profile, intent_prefs, job("AWS Kubernetes Terraform infrastructure", title="Senior DevOps Engineer", workplace="hybrid", locations=("Chennai",)))
+        self.assertEqual(good["taxonomy"]["seniority"], "senior")
+        self.assertEqual(good["blockers"], [])
+
+        staff_avoid = score_job(profile, intent_prefs, job("AWS Kubernetes Mainframe support", title="Staff DevOps Engineer", workplace="hybrid", locations=("Chennai",)))
+        self.assertIn("seniority_mismatch", staff_avoid["blockers"])
+        self.assertIn("avoid_keyword_conflict", staff_avoid["blockers"])
+        self.assertIn("missing_must_have_skill", staff_avoid["blockers"])

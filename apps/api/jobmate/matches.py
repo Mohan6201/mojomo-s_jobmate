@@ -29,7 +29,8 @@ def current_inputs(db, owner):
     if not fingerprint.get("location_priorities"):
         fingerprint.pop("location_priorities", None)
     for key in ("min_route_coverage", "blocked_employers", "employment_types",
-                "target_stages", "work_authorization_details", "notifications"):
+                "target_stages", "work_authorization_details", "notifications",
+                "target_seniorities", "target_categories", "must_have_skills", "avoid_keywords"):
         if fingerprint.get(key) == Preferences.model_fields[key].get_default(call_default_factory=True):
             fingerprint.pop(key, None)
     digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -44,13 +45,22 @@ def rebuild(db, inputs, after_id, limit):
         (after_id, limit + 1),
     ).fetchall()
     values = []
+    tax_updates = []
     for job in rows[:limit]:
         result = score_job(facts, prefs, job)
         values.append((revision, job["id"], digest, job["signature"], ALGORITHM,
                        result["score"], result["coverage"], Jsonb(result["components"]),
                        Jsonb(result["blockers"]), result["rationale"]))
+        tax = result.get("taxonomy") or {}
+        if tax.get("category") or tax.get("seniority"):
+            tax_updates.append((tax.get("category"), tax.get("seniority"), job["id"]))
     if values:
         with db.cursor() as cursor:
+            if tax_updates:
+                cursor.executemany(
+                    "UPDATE jobs SET category = %s, seniority = %s WHERE id = %s AND (category IS DISTINCT FROM %s OR seniority IS DISTINCT FROM %s)",
+                    [(cat, sen, jid, cat, sen) for cat, sen, jid in tax_updates],
+                )
             cursor.executemany(
                 """INSERT INTO job_matches
                        (profile_revision_id, job_id, preferences_hash, job_signature, algorithm,
@@ -85,12 +95,21 @@ def rebuild_unscored(db, owner, inputs, limit: int = 500):
     if not rows:
         return 0
     values = []
+    tax_updates = []
     for job in rows:
         result = score_job(facts, prefs, job)
         values.append((revision, job["id"], digest, job["signature"], ALGORITHM,
                        result["score"], result["coverage"], Jsonb(result["components"]),
                        Jsonb(result["blockers"]), result["rationale"]))
+        tax = result.get("taxonomy") or {}
+        if tax.get("category") or tax.get("seniority"):
+            tax_updates.append((tax.get("category"), tax.get("seniority"), job["id"]))
     with db.cursor() as cursor:
+        if tax_updates:
+            cursor.executemany(
+                "UPDATE jobs SET category = %s, seniority = %s WHERE id = %s AND (category IS DISTINCT FROM %s OR seniority IS DISTINCT FROM %s)",
+                [(cat, sen, jid, cat, sen) for cat, sen, jid in tax_updates],
+            )
         cursor.executemany(
             """INSERT INTO job_matches
                    (profile_revision_id, job_id, preferences_hash, job_signature, algorithm,
@@ -125,9 +144,44 @@ def profile_facets(db, inputs):
              ON route.profile_revision_id = scored.profile_revision_id AND route.job_id = scored.job_id
             AND route.preferences_hash = scored.preferences_hash AND route.algorithm = scored.algorithm
             AND route.job_signature = job.signature AND route.strategy_revision = %s
-           WHERE scored.profile_revision_id = %s AND scored.preferences_hash = %s AND scored.algorithm = %s""",
+           WHERE scored.profile_revision_id = %s AND scored.preferences_hash = %s AND scored.algorithm = %s
+             AND NOT EXISTS (
+                 SELECT 1 FROM job_feedback fb
+                 JOIN profile_revisions pr ON pr.id = scored.profile_revision_id
+                 WHERE fb.owner_id = pr.owner_id AND fb.job_id = job.id AND fb.signal IN ('dismissed', 'not_relevant')
+             )""",
         (REVISION, revision, digest, ALGORITHM),
     ).fetchone()
+
+    cat_rows = db.execute(
+        """SELECT COALESCE(job.category, 'Engineering / Other') AS category, count(*) AS count
+           FROM job_matches AS scored
+           JOIN matchable_jobs AS job ON job.id = scored.job_id AND job.signature = scored.job_signature
+           WHERE scored.profile_revision_id = %s AND scored.preferences_hash = %s AND scored.algorithm = %s
+             AND NOT EXISTS (
+                 SELECT 1 FROM job_feedback fb
+                 JOIN profile_revisions pr ON pr.id = scored.profile_revision_id
+                 WHERE fb.owner_id = pr.owner_id AND fb.job_id = job.id AND fb.signal IN ('dismissed', 'not_relevant')
+             )
+           GROUP BY 1
+           ORDER BY count DESC, 1 ASC""",
+        (revision, digest, ALGORITHM),
+    ).fetchall()
+
+    sen_rows = db.execute(
+        """SELECT COALESCE(job.seniority, 'mid') AS seniority, count(*) AS count
+           FROM job_matches AS scored
+           JOIN matchable_jobs AS job ON job.id = scored.job_id AND job.signature = scored.job_signature
+           WHERE scored.profile_revision_id = %s AND scored.preferences_hash = %s AND scored.algorithm = %s
+             AND NOT EXISTS (
+                 SELECT 1 FROM job_feedback fb
+                 JOIN profile_revisions pr ON pr.id = scored.profile_revision_id
+                 WHERE fb.owner_id = pr.owner_id AND fb.job_id = job.id AND fb.signal IN ('dismissed', 'not_relevant')
+             )
+           GROUP BY 1
+           ORDER BY count DESC, 1 ASC""",
+        (revision, digest, ALGORITHM),
+    ).fetchall()
 
     skill_rows = db.execute(
         """SELECT skill, count(*) AS count
@@ -145,11 +199,20 @@ def profile_facets(db, inputs):
     approved_skills = [f["value"] for f in facts if f["kind"] == "skill"]
     return {
         "counts": counts,
+        "categories": cat_rows,
+        "seniorities": sen_rows,
         "skills": skill_rows,
         "approved_skill_count": len(approved_skills),
         "locations": prefs.get("locations", []),
         "work_modes": prefs.get("work_modes", []),
         "min_match_score": prefs.get("min_match_score", 75),
+        "intent": {
+            "target_seniorities": prefs.get("target_seniorities", []),
+            "target_categories": prefs.get("target_categories", []),
+            "must_have_skills": prefs.get("must_have_skills", []),
+            "avoid_keywords": prefs.get("avoid_keywords", []),
+            "blocked_employers": prefs.get("blocked_employers", []),
+        },
     }
 
 
@@ -163,6 +226,9 @@ def rankings(
     preferred=False,
     role=None,
     skill=None,
+    category=None,
+    seniority=None,
+    show_dismissed=False,
     location_fit=None,
     strategy=None,
     min_score=None,
@@ -175,6 +241,7 @@ def rankings(
         "recent": "first_seen_at DESC, score DESC NULLS LAST, job_id",
     }.get(
         sort,
+        "(feedback_signal = 'interested') DESC NULLS LAST, "
         "(matched_roles <> '[]'::jsonb) DESC, (location_matched) DESC, "
         "(components #>> '{location,evidence,priority}')::int ASC NULLS LAST, "
         "score DESC NULLS LAST, jsonb_array_length(matched_skills) DESC, coverage DESC, job_id",
@@ -184,6 +251,10 @@ def rankings(
         f"""WITH ranked AS (
            SELECT job.id AS job_id, job.company, job.title, job.apply_url, job.locations, job.workplace,
                   job.ats_type, job.first_seen_at,
+                  COALESCE(job.category, 'Engineering / Other') AS category,
+                  COALESCE(job.seniority, 'mid') AS seniority,
+                  fb.signal AS feedback_signal,
+                  fb.reason AS feedback_reason,
                   (SELECT max(source_timestamp) FROM job_observations o
                    WHERE o.job_id = job.id AND o.expired_at IS NULL) AS source_timestamp,
                   job.description AS description_excerpt,
@@ -207,6 +278,8 @@ def rankings(
                      AND e.verified_at >= now() - interval '21 days') AS referrer_count
            FROM job_matches AS scored JOIN matchable_jobs AS job
              ON job.id = scored.job_id AND job.signature = scored.job_signature
+           LEFT JOIN profile_revisions pr ON pr.id = scored.profile_revision_id
+           LEFT JOIN job_feedback fb ON fb.owner_id = pr.owner_id AND fb.job_id = job.id
            LEFT JOIN job_routes AS route
              ON route.profile_revision_id = scored.profile_revision_id AND route.job_id = scored.job_id
              AND route.preferences_hash = scored.preferences_hash AND route.algorithm = scored.algorithm
@@ -214,12 +287,15 @@ def rankings(
            WHERE scored.profile_revision_id = %s AND scored.preferences_hash = %s
              AND scored.algorithm = %s AND (%s::bigint IS NULL OR scored.job_id = %s)
              AND (%s = '' OR strpos(lower(concat_ws(' ', job.title, job.company, job.workplace,
-                  array_to_string(job.locations, ' '))), lower(%s)) > 0)
+                  COALESCE(job.category, ''), COALESCE(job.seniority, ''), array_to_string(job.locations, ' '))), lower(%s)) > 0)
            )
            SELECT * FROM ranked
            WHERE (NOT %s OR matched_roles <> '[]'::jsonb)
+             AND (%s OR COALESCE(feedback_signal, '') NOT IN ('dismissed', 'not_relevant'))
              AND (%s::text IS NULL OR matched_roles ? %s)
              AND (%s::text IS NULL OR matched_skills ? %s)
+             AND (%s::text IS NULL OR %s = 'all' OR category = %s)
+             AND (%s::text IS NULL OR %s = 'all' OR seniority = %s)
              AND (%s::text IS NULL OR %s = 'all'
                   OR (%s = 'matched' AND location_matched)
                   OR (%s = 'no_blockers' AND blockers = '[]'::jsonb)
@@ -241,10 +317,17 @@ def rankings(
             query,
             query,
             preferred,
+            show_dismissed,
             role,
             role,
             skill,
             skill,
+            category,
+            category,
+            category,
+            seniority,
+            seniority,
+            seniority,
             location_fit,
             location_fit,
             location_fit,

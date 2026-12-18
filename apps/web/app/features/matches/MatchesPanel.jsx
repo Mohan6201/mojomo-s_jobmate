@@ -11,7 +11,8 @@ import {
   SearchField,
   listingLocation,
 } from '../../components/workspace-ui';
-import { Bot, Eye } from 'lucide-react';
+import { Bot, Eye, SlidersHorizontal, Sparkles, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { GlassCard, Pill } from '../../components/ui';
 import AgentCopilotDrawer from './AgentCopilotDrawer';
 import JobReview from './JobReview';
 import ResumeTailor from './ResumeTailor';
@@ -24,6 +25,15 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
   const [search, setSearch] = useState(initialMatchFilter?.query ?? '');
   const [scope, setScope] = useState(initialMatchFilter?.scope ?? 'preferred');
   const [skillFilter, setSkillFilter] = useState(initialMatchFilter?.skill ?? '');
+  const [categoryFilter, setCategoryFilter] = useState(initialMatchFilter?.category ?? 'all');
+  const [seniorityFilter, setSeniorityFilter] = useState(initialMatchFilter?.seniority ?? 'all');
+  const [intentOpen, setIntentOpen] = useState(false);
+  const [intentSeniorities, setIntentSeniorities] = useState([]);
+  const [intentCategories, setIntentCategories] = useState([]);
+  const [intentMustSkills, setIntentMustSkills] = useState('');
+  const [intentAvoidKw, setIntentAvoidKw] = useState('');
+  const [intentBlockedCos, setIntentBlockedCos] = useState('');
+  const [dismissMenuJobId, setDismissMenuJobId] = useState(null);
   const [locationFit, setLocationFit] = useState(initialMatchFilter?.locationFit ?? 'all');
   const [strategyFilter, setStrategyFilter] = useState(initialMatchFilter?.strategy ?? 'all');
   const [minScore, setMinScore] = useState(initialMatchFilter?.minScore ?? '');
@@ -51,6 +61,8 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
   if (scope === 'preferred') filters.set('preferred', 'true');
   if (scope.startsWith('role:')) filters.set('role', scope.slice(5));
   if (skillFilter) filters.set('skill', skillFilter);
+  if (categoryFilter && categoryFilter !== 'all') filters.set('category', categoryFilter);
+  if (seniorityFilter && seniorityFilter !== 'all') filters.set('seniority', seniorityFilter);
   if (locationFit && locationFit !== 'all') filters.set('location_fit', locationFit);
   if (strategyFilter && strategyFilter !== 'all') filters.set('strategy', strategyFilter);
   if (minScore !== '') filters.set('min_score', minScore);
@@ -74,6 +86,16 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
   const facets = list.data?.facets;
   const counts = facets?.counts;
   const threshold = facets?.min_match_score ?? 75;
+
+  useEffect(() => {
+    const intent = facets?.intent;
+    if (!intent) return;
+    setIntentSeniorities(intent.target_seniorities || []);
+    setIntentCategories(intent.target_categories || []);
+    setIntentMustSkills((intent.must_have_skills || []).join(', '));
+    setIntentAvoidKw((intent.avoid_keywords || []).join(', '));
+    setIntentBlockedCos((intent.blocked_employers || []).join(', '));
+  }, [facets?.intent]);
 
   useEffect(() => {
     if (!targetRoles) return;
@@ -106,6 +128,8 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
     setSearch('');
     setScope(roles.length ? 'preferred' : 'all');
     setSkillFilter('');
+    setCategoryFilter('all');
+    setSeniorityFilter('all');
     setLocationFit('all');
     setStrategyFilter('all');
     setMinScore('');
@@ -116,6 +140,8 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
   const hasActiveFilters = Boolean(
     search ||
       skillFilter ||
+      categoryFilter !== 'all' ||
+      seniorityFilter !== 'all' ||
       locationFit !== 'all' ||
       strategyFilter !== 'all' ||
       minScore !== '' ||
@@ -169,7 +195,160 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
         >
           Refresh routes
         </button>
+        <button
+          type="button"
+          className="secondary"
+          onClick={() => setIntentOpen((o) => !o)}
+        >
+          <SlidersHorizontal className="inline h-3.5 w-3.5 mr-1" />
+          {intentOpen ? 'Hide Intent Brain' : 'Tune My Intent'}
+        </button>
       </PanelBar>
+
+      {intentOpen && (
+        <GlassCard className="mb-4 p-4 space-y-3 border-emerald-500/35 bg-emerald-500/5" aria-label="User intent profile editor">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-bold text-[var(--jm-text)]">
+                <Sparkles className="h-4 w-4 text-emerald-400" />
+                User-First Intent Profile (Categories, Seniority, Must-Haves &amp; Dealbreakers)
+              </h3>
+              <p className="text-xs text-[var(--jm-muted)]">
+                Teach Jobmate what you actually want and reject — just like LinkedIn &amp; Naukri&apos;s personalized intent ranker.
+              </p>
+            </div>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div>
+              <span className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--jm-muted)]">
+                Target Seniority Levels (leave empty for all)
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  ['entry', 'Entry / Intern'],
+                  ['mid', 'Mid Level'],
+                  ['senior', 'Senior'],
+                  ['staff', 'Staff / Principal / Architect'],
+                  ['management', 'Lead / Engineering Mgr'],
+                ].map(([val, lbl]) => {
+                  const active = intentSeniorities.includes(val);
+                  return (
+                    <button
+                      key={val}
+                      type="button"
+                      className="skill-chip-filter"
+                      aria-pressed={active}
+                      onClick={() =>
+                        setIntentSeniorities((prev) =>
+                          prev.includes(val) ? prev.filter((x) => x !== val) : [...prev, val]
+                        )
+                      }
+                    >
+                      {lbl}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div>
+              <span className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-[var(--jm-muted)]">
+                Target Standardized Categories
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Cloud / DevOps / SRE',
+                  'Backend / Platform',
+                  'Cybersecurity / AppSec',
+                  'Data / AI / ML',
+                  'Frontend / Design',
+                  'Product / Leadership',
+                ].map((cat) => {
+                  const active = intentCategories.includes(cat);
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      className="skill-chip-filter"
+                      aria-pressed={active}
+                      onClick={() =>
+                        setIntentCategories((prev) =>
+                          prev.includes(cat) ? prev.filter((x) => x !== cat) : [...prev, cat]
+                        )
+                      }
+                    >
+                      {cat}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+          <div className="grid gap-3 md:grid-cols-3">
+            <label className="text-xs font-medium text-[var(--jm-text)]">
+              Must-Have Core Stack (comma separated)
+              <input
+                type="text"
+                value={intentMustSkills}
+                onChange={(e) => setIntentMustSkills(e.target.value)}
+                placeholder="e.g. AWS, Kubernetes, Terraform"
+                className="mt-1 w-full rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] px-3 py-1.5 text-xs text-[var(--jm-text)]"
+              />
+            </label>
+            <label className="text-xs font-medium text-[var(--jm-text)]">
+              Dealbreaker / Avoid Keywords
+              <input
+                type="text"
+                value={intentAvoidKw}
+                onChange={(e) => setIntentAvoidKw(e.target.value)}
+                placeholder="e.g. SAP, Mainframe, Support L1, Cobol"
+                className="mt-1 w-full rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] px-3 py-1.5 text-xs text-[var(--jm-text)]"
+              />
+            </label>
+            <label className="text-xs font-medium text-[var(--jm-text)]">
+              Excluded Companies
+              <input
+                type="text"
+                value={intentBlockedCos}
+                onChange={(e) => setIntentBlockedCos(e.target.value)}
+                placeholder="Comma separated companies to exclude"
+                className="mt-1 w-full rounded-xl border border-[var(--jm-border)] bg-[var(--jm-surface)] px-3 py-1.5 text-xs text-[var(--jm-text)]"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                act(() =>
+                  mutate(async () => {
+                    const parseCsv = (s) =>
+                      s
+                        .split(',')
+                        .map((x) => x.trim())
+                        .filter(Boolean);
+                    await request('/api/preferences/intent', 'POST', {
+                      target_seniorities: intentSeniorities,
+                      target_categories: intentCategories,
+                      must_have_skills: parseCsv(intentMustSkills).slice(0, 15),
+                      avoid_keywords: parseCsv(intentAvoidKw).slice(0, 25),
+                      blocked_employers: parseCsv(intentBlockedCos).slice(0, 100),
+                    });
+                    let cursor = 0;
+                    do {
+                      const page = await request('/api/matches/rebuild?after_id=' + cursor, 'POST');
+                      cursor = page.next_after_id;
+                    } while (cursor !== null);
+                    setIntentOpen(false);
+                  }, 'Intent profile saved & all opportunities re-ranked.')
+                )
+              }
+            >
+              Save Intent &amp; Re-rank Matches
+            </button>
+          </div>
+        </GlassCard>
+      )}
 
       <section className="filter-surface profile-filter-panel" aria-label="Profile-based filters">
         <div className="filter-bar matches-controls">
@@ -255,6 +434,26 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
           </div>
 
           <div className="match-role-filter">
+            <label htmlFor="match-seniority">Seniority level</label>
+            <select
+              id="match-seniority"
+              value={seniorityFilter}
+              onChange={(e) => {
+                setOffset(0);
+                setSeniorityFilter(e.target.value);
+              }}
+              disabled={busy}
+            >
+              <option value="all">All seniority tiers</option>
+              <option value="entry">Entry / Intern</option>
+              <option value="mid">Mid Level</option>
+              <option value="senior">Senior</option>
+              <option value="staff">Staff / Principal</option>
+              <option value="management">Manager / Lead</option>
+            </select>
+          </div>
+
+          <div className="match-role-filter">
             <label htmlFor="match-sort">Sort by</label>
             <select
               id="match-sort"
@@ -283,6 +482,37 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
             </button>
           )}
         </div>
+
+        {!!facets?.categories?.length && (
+          <div className="skill-filter-bar" role="group" aria-label="Filter by standardized job category">
+            <span className="subtle">Categories:</span>
+            <button
+              type="button"
+              className="skill-chip-filter"
+              aria-pressed={categoryFilter === 'all'}
+              onClick={() => {
+                setOffset(0);
+                setCategoryFilter('all');
+              }}
+            >
+              All Categories
+            </button>
+            {facets.categories.map((item) => (
+              <button
+                key={item.category}
+                type="button"
+                className="skill-chip-filter"
+                aria-pressed={categoryFilter === item.category}
+                onClick={() => {
+                  setOffset(0);
+                  setCategoryFilter(categoryFilter === item.category ? 'all' : item.category);
+                }}
+              >
+                {item.category} ({item.count})
+              </button>
+            ))}
+          </div>
+        )}
 
         {!!facets?.skills?.length && (
           <div className="skill-filter-bar" role="group" aria-label="Filter by résumé skill">
@@ -341,6 +571,18 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
             </header>
             <p className="match-meta">
               {listingLocation(job)}
+              {job.category && (
+                <>
+                  {' · '}
+                  <Pill tone="sky">{job.category}</Pill>
+                </>
+              )}
+              {job.seniority && (
+                <>
+                  {' '}
+                  <Pill tone="neutral">{label(job.seniority)}</Pill>
+                </>
+              )}
               {job.ats_type && (
                 <>
                   {' · '}
@@ -531,7 +773,72 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
                   Prep Interview
                 </button>
               )}
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                aria-pressed={job.feedback_signal === 'interested'}
+                onClick={() =>
+                  act(() =>
+                    mutate(
+                      () =>
+                        request(`/api/matches/${job.job_id}/feedback`, 'POST', {
+                          signal: 'interested',
+                          reason: '',
+                        }),
+                      'Marked Interested — similar roles & stacks boosted.'
+                    )
+                  )
+                }
+              >
+                <ThumbsUp className="inline h-3.5 w-3.5 mr-1" />
+                {job.feedback_signal === 'interested' ? 'Boosted' : 'More like this'}
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy}
+                onClick={() => setDismissMenuJobId(dismissMenuJobId === job.job_id ? null : job.job_id)}
+              >
+                <ThumbsDown className="inline h-3.5 w-3.5 mr-1" /> Not relevant
+              </button>
             </div>
+            {dismissMenuJobId === job.job_id && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--jm-border)] bg-[var(--jm-elevated)] p-2 text-xs">
+                <span className="font-semibold text-[var(--jm-muted)] mr-1">Teach Jobmate why:</span>
+                {[
+                  ['too_senior', 'Too senior'],
+                  ['wrong_role', 'Wrong role'],
+                  ['wrong_location', 'Wrong location'],
+                  ['avoid_company', `Avoid ${job.company}`],
+                  ['wrong_stack', 'Wrong tech stack'],
+                ].map(([reasonKey, reasonLabel]) => (
+                  <button
+                    key={reasonKey}
+                    type="button"
+                    className="skill-chip-filter"
+                    disabled={busy}
+                    onClick={() =>
+                      act(async () => {
+                        setDismissMenuJobId(null);
+                        const res = await request(`/api/matches/${job.job_id}/feedback`, 'POST', {
+                          signal: 'not_relevant',
+                          reason: reasonKey,
+                        });
+                        await list.refresh();
+                        setStatus(
+                          res.learned_rule
+                            ? `Hidden from feed & learned: ${res.learned_rule}.`
+                            : 'Hidden from matches to sharpen recommendations.'
+                        );
+                      })
+                    }
+                  >
+                    {reasonLabel}
+                  </button>
+                ))}
+              </div>
+            )}
           </article>
         ))}
       </div>

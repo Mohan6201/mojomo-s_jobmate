@@ -668,3 +668,61 @@ def fetch(board: Board, contact: str, proxy: str | None = None):
     honor_robots(opener, url, agent)
     request = Request(url, headers={"Accept": "application/json", "User-Agent": agent})
     return normalize(board, _read_json(opener, request))
+
+
+_TAXONOMY_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Cloud / DevOps / SRE", (
+        "devops", "sre", "site reliability", "cloud", "platform engineer", "infrastructure",
+        "kubernetes", "terraform", "aws", "azure", "gcp", "release engineer", "production engineer",
+        "build engineer", "observability", "linux", "sysadmin", "systems engineer",
+    )),
+    ("Cybersecurity / AppSec", (
+        "security", "appsec", "devsecops", "soc", "iam", "infosec", "zero trust",
+        "penetration", "vulnerability", "cyber", "threat",
+    )),
+    ("Data / AI / ML", (
+        "data engineer", "data scientist", "machine learning", "ml", "ai", "llm", "genai",
+        "analytics", "mlops", "data analyst", "snowflake", "spark", "airflow", "dbt", "etl",
+    )),
+    ("Frontend / Design", (
+        "frontend", "front-end", "front end", "react", "next.js", "ui engineer", "ux engineer",
+        "design engineer", "angular", "vue", "typescript", "web designer", "product designer", "ux designer",
+    )),
+    ("Backend / Platform", (
+        "backend", "back-end", "back end", "full stack", "fullstack", "software engineer",
+        "software developer", "sde", "golang", "python engineer", "java developer", "distributed systems",
+        "api engineer", "microservices", "database", "dba",
+    )),
+    ("Product / Leadership", (
+        "product manager", "product owner", "program manager", "project manager",
+        "engineering manager", "scrum master", "technical writer",
+    )),
+)
+
+
+def classify_posting_taxonomy(title: str, description: str = "") -> dict[str, str]:
+    t_low = f" {(title or '').casefold()} "
+    d_low = f" {(description or '')[:2000].casefold()} "
+    if re.search(r"\b(intern|internship|graduate|trainee|apprentice)\b", t_low):
+        seniority = "entry"
+    elif re.search(r"\b(vp|vice president|director|head of|engineering manager|em|manager)\b", t_low):
+        seniority = "management"
+    elif re.search(r"\b(staff|principal|distinguished|architect|fellow|sr\.?\s*staff)\b", t_low):
+        seniority = "staff"
+    elif re.search(r"\b(sr\.?|senior|lead|iii|sde\s*3|sde-3|l5)\b", t_low):
+        seniority = "senior"
+    elif re.search(r"\b(jr\.?|junior|associate|entry|sde\s*1|sde-1|i)\b", t_low):
+        seniority = "entry"
+    else:
+        seniority = "mid"
+
+    category = "Engineering / Other"
+    best_hits = 0
+    for cat_name, keywords in _TAXONOMY_CATEGORIES:
+        t_hits = sum(3 for kw in keywords if f" {kw} " in t_low or (len(kw) >= 4 and kw in t_low))
+        d_hits = sum(1 for kw in keywords if kw in d_low)
+        total_hits = t_hits + min(3, d_hits)
+        if total_hits > best_hits:
+            best_hits = total_hits
+            category = cat_name
+    return {"category": category, "seniority": seniority}

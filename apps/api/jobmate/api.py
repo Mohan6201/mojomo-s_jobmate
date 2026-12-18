@@ -5,7 +5,7 @@ import re
 import os
 from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path, PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg import AsyncConnection, OperationalError
 from psycopg.types.json import Jsonb
+from pydantic import Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from .auth import (COOKIE, clear_session_cookie, issue_session, public_origin,
@@ -45,7 +46,7 @@ from .roles import matching_targets
 from .scoring import location_component
 from .routes_store import rebuild_routes
 from .identity import PASSWORD_VERSION, normalize_email, password_hash, password_matches
-from .models import Credentials, Preferences, ProfileApproval
+from .models import Credentials, Preferences, ProfileApproval, Short, StrictModel
 from .resume import MAX_UPLOAD, ResumeError, extract_candidates, extract_text
 from .workspace import mount_workspace
 from .workspace_events import router as workspace_events_router, ws_router as workspace_ws_router
@@ -563,6 +564,41 @@ def update_preferences(owner: Owner, settings: Preferences) -> Preferences:
     return validated
 
 
+class IntentUpdateIn(StrictModel):
+    target_seniorities: list[Literal["entry", "mid", "senior", "staff", "management"]] = Field(default_factory=list, max_length=5)
+    target_categories: list[Short] = Field(default_factory=list, max_length=8)
+    must_have_skills: list[Short] = Field(default_factory=list, max_length=15)
+    avoid_keywords: list[Short] = Field(default_factory=list, max_length=25)
+    blocked_employers: list[Short] | None = Field(default=None, max_length=100)
+
+
+class JobFeedbackIn(StrictModel):
+    signal: Literal["interested", "dismissed", "not_relevant"]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)] = ""
+
+
+@app.post("/api/preferences/intent", dependencies=MUTATION)
+def update_user_intent(owner: Owner, data: IntentUpdateIn) -> Preferences:
+    with connect() as db:
+        db.execute("SELECT id FROM owner WHERE id = %s FOR UPDATE", (owner,))
+        row = db.execute("SELECT settings FROM preferences WHERE owner_id = %s", (owner,)).fetchone()
+        current = Preferences.model_validate(row["settings"]) if row else Preferences()
+        merged = current.model_dump(mode="json")
+        merged["target_seniorities"] = data.target_seniorities
+        merged["target_categories"] = data.target_categories
+        merged["must_have_skills"] = data.must_have_skills
+        merged["avoid_keywords"] = data.avoid_keywords
+        if data.blocked_employers is not None:
+            merged["blocked_employers"] = data.blocked_employers
+        validated = Preferences.model_validate(merged)
+        db.execute(
+            """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
+               ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
+            (owner, Jsonb(validated.model_dump(mode="json"))),
+        )
+    return validated
+
+
 @app.post("/api/preferences/location-preview", dependencies=MUTATION)
 def preview_location_priorities(owner: Owner, settings: Preferences):
     prefs = settings.model_dump(mode="json")
@@ -615,6 +651,9 @@ def list_matches(
     preferred: bool = False,
     role: str | None = Query(None, min_length=1, max_length=160),
     skill: str | None = Query(None, min_length=1, max_length=160),
+    category: str | None = Query(None, min_length=1, max_length=120),
+    seniority: str | None = Query(None, pattern=r"^(all|entry|mid|senior|staff|management)$"),
+    show_dismissed: bool = False,
     location_fit: str | None = Query(None, pattern=r"^(all|matched|no_blockers|resume_skills)$"),
     strategy: str | None = Query(None, pattern=r"^(all|actionable|DIRECT_ATS|REFERRAL_FIRST|EMAIL_RECRUITER|PORTAL_APPLY|SKIP)$"),
     min_score: int | None = Query(None, ge=0, le=100),
@@ -634,6 +673,9 @@ def list_matches(
             preferred=preferred and bool(roles),
             role=role,
             skill=skill,
+            category=category,
+            seniority=seniority,
+            show_dismissed=show_dismissed,
             location_fit=location_fit,
             strategy=strategy,
             min_score=min_score,
@@ -647,3 +689,56 @@ def list_matches(
             "has_more": len(rows) > limit,
             "facets": facets,
         }
+
+
+@app.post("/api/matches/{job_id}/feedback", dependencies=MUTATION)
+def record_match_feedback(owner: Owner, job_id: int, data: JobFeedbackIn):
+    learned_rule = None
+    with connect() as db:
+        job = db.execute("SELECT id, company, seniority FROM jobs WHERE id = %s", (job_id,)).fetchone()
+        if not job:
+            raise HTTPException(404, "Job not found")
+        db.execute(
+            """INSERT INTO job_feedback (owner_id, job_id, signal, reason, created_at)
+               VALUES (%s, %s, %s, %s, now())
+               ON CONFLICT (owner_id, job_id) DO UPDATE SET
+                   signal = excluded.signal,
+                   reason = excluded.reason,
+                   created_at = now()""",
+            (owner, job_id, data.signal, data.reason),
+        )
+        if data.signal in {"dismissed", "not_relevant"} and data.reason in {"avoid_company", "too_senior"}:
+            row = db.execute("SELECT settings FROM preferences WHERE owner_id = %s", (owner,)).fetchone()
+            prefs = Preferences.model_validate(row["settings"]) if row else Preferences()
+            merged = prefs.model_dump(mode="json")
+            changed = False
+            if data.reason == "avoid_company" and job["company"]:
+                blocked = list(merged.get("blocked_employers") or [])
+                if job["company"] not in blocked and len(blocked) < 100:
+                    blocked.append(job["company"])
+                    merged["blocked_employers"] = blocked
+                    changed = True
+                    learned_rule = f"Added {job['company']} to excluded employers"
+            elif data.reason == "too_senior" and (job.get("seniority") in {"staff", "management"} or not merged.get("target_seniorities")):
+                cur_sen = list(merged.get("target_seniorities") or ["entry", "mid", "senior", "staff", "management"])
+                narrowed = [s for s in cur_sen if s not in {"staff", "management"}]
+                if not narrowed:
+                    narrowed = ["mid", "senior"]
+                if narrowed != merged.get("target_seniorities"):
+                    merged["target_seniorities"] = narrowed
+                    changed = True
+                    learned_rule = "Narrowed seniority target to Entry / Mid / Senior"
+            if changed:
+                validated = Preferences.model_validate(merged)
+                db.execute(
+                    """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
+                       ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
+                    (owner, Jsonb(validated.model_dump(mode="json"))),
+                )
+    return {"ok": True, "job_id": job_id, "signal": data.signal, "reason": data.reason, "learned_rule": learned_rule}
+
+
+@app.delete("/api/matches/{job_id}/feedback", dependencies=MUTATION, status_code=204)
+def undo_match_feedback(owner: Owner, job_id: int):
+    with connect() as db:
+        db.execute("DELETE FROM job_feedback WHERE owner_id = %s AND job_id = %s", (owner, job_id))

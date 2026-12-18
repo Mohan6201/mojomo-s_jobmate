@@ -121,4 +121,8 @@ class Preferences(StrictModel):
     min_match_score: int = Field(default=75, ge=0, le=100)
     min_route_coverage: int = Field(default=60, ge=0, le=100)
     blocked_employers: list[Short] = Field(default_factory=list, max_length=100)
+    target_seniorities: list[Literal["entry", "mid", "senior", "staff", "management"]] = Field(default_factory=list, max_length=5)
+    target_categories: list[Short] = Field(default_factory=list, max_length=8)
+    must_have_skills: list[Short] = Field(default_factory=list, max_length=15)
+    avoid_keywords: list[Short] = Field(default_factory=list, max_length=25)
     notifications: NotificationPreferences = Field(default_factory=NotificationPreferences)

@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from jobmate_worker.sources import Board, InvalidFeed, fetch, grouping_key, honor_robots, normalize
+from jobmate_worker.sources import Board, InvalidFeed, classify_posting_taxonomy, fetch, grouping_key, honor_robots, normalize
 
 
 class IngestionAdapterTests(unittest.TestCase):
@@ -227,3 +227,13 @@ class IngestionAdapterTests(unittest.TestCase):
         }
         job, = normalize(Board("greenhouse", "contentstack", "Contentstack"), {"jobs": [row, ], "meta": {"total": 1}})
         self.assertEqual(job.apply_url, "https://job-boards.greenhouse.io/contentstack/jobs/8012760003")
+
+    def test_classify_posting_taxonomy_assigns_category_and_seniority(self):
+        self.assertEqual(
+            classify_posting_taxonomy("Senior Cloud DevOps Engineer", "AWS Terraform Kubernetes"),
+            {"category": "Cloud / DevOps / SRE", "seniority": "senior"},
+        )
+        self.assertEqual(
+            classify_posting_taxonomy("Software Engineer Intern", "Python React"),
+            {"category": "Backend / Platform", "seniority": "entry"},
+        )
