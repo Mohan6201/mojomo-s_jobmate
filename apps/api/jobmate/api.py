@@ -48,6 +48,7 @@ from .routes_store import rebuild_routes
 from .identity import PASSWORD_VERSION, normalize_email, password_hash, password_matches
 from .models import Credentials, Preferences, ProfileApproval, Short, StrictModel
 from .resume import MAX_UPLOAD, ResumeError, extract_candidates, extract_text
+from .user_intent import trigger_background_sync
 from .workspace import mount_workspace
 from .workspace_events import router as workspace_events_router, ws_router as workspace_ws_router
 
@@ -517,11 +518,13 @@ def approve_profile(owner: Owner, approval: ProfileApproval):
             raise HTTPException(422, "Remove duplicate profile facts")
         if sum(fact["kind"] == "experience_years" for fact in facts) > 1:
             raise HTTPException(422, "Enter at most one confirmed total experience value")
-        return db.execute(
+        created_rev = db.execute(
             """INSERT INTO profile_revisions (owner_id, resume_id, facts) VALUES (%s, %s, %s)
                RETURNING id AS revision, resume_id, facts, created_at""",
             (owner, approval.resume_id, Jsonb(facts)),
         ).fetchone()
+    trigger_background_sync(owner, full_rebuild=True)
+    return created_rev
 
 
 @app.get("/api/preferences")
@@ -561,6 +564,7 @@ def update_preferences(owner: Owner, settings: Preferences) -> Preferences:
                ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
             (owner, Jsonb(validated.model_dump(mode="json"))),
         )
+    trigger_background_sync(owner, full_rebuild=True)
     return validated
 
 
@@ -596,6 +600,7 @@ def update_user_intent(owner: Owner, data: IntentUpdateIn) -> Preferences:
                ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
             (owner, Jsonb(validated.model_dump(mode="json"))),
         )
+    trigger_background_sync(owner, full_rebuild=True)
     return validated
 
 
@@ -735,6 +740,8 @@ def record_match_feedback(owner: Owner, job_id: int, data: JobFeedbackIn):
                        ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
                     (owner, Jsonb(validated.model_dump(mode="json"))),
                 )
+    if learned_rule:
+        trigger_background_sync(owner, full_rebuild=True)
     return {"ok": True, "job_id": job_id, "signal": data.signal, "reason": data.reason, "learned_rule": learned_rule}
 
 

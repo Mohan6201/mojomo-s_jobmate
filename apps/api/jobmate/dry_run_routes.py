@@ -29,6 +29,7 @@ from .resume_pdf import build_tailored_pdf
 from .routing import REVISION
 from .scoring import ALGORITHM
 from .security_routes import record_audit
+from .user_intent import recheck_paused_runs_for_owner, record_implicit_interest, trigger_background_sync
 
 router = APIRouter(prefix="/api/dry-runs", tags=["Application dry runs"])
 Owner = Annotated[int, Depends(require_owner)]
@@ -174,6 +175,7 @@ def enqueue(owner: Owner, job_id: int = Query(ge=1)):
         ).fetchone()
         if not row:
             raise HTTPException(409, "A dry run is already active for this job")
+        record_implicit_interest(db, owner, job_id)
         return row
 
 
@@ -207,6 +209,7 @@ def upsert_saved_answer(owner: Owner, data: SavedAnswerIn):
                RETURNING question_key, question_label, answer, source, updated_at""",
             (owner, q_key, data.question_label[:220], data.answer[:2000]),
         ).fetchone()
+    trigger_background_sync(owner, full_rebuild=False)
     return row
 
 
@@ -224,85 +227,10 @@ def delete_saved_answer(owner: Owner, question_key: str):
 @router.post("/recheck-paused", dependencies=MUTATION)
 def recheck_paused_runs(owner: Owner):
     """Re-evaluate all paused (needs_approval) dry runs with updated profile facts, sponsorship rules, prior-employer checks, and saved answers."""
-    resolved_runs = 0
-    promoted_runs = 0
-    with connect() as db:
-        inputs = current_inputs(db, owner)
-        if not inputs:
-            raise HTTPException(409, "Approve a profile first")
-        revision, facts, prefs, digest = inputs
-        details = load_effective_details(db, owner, facts)
-        saved_map = _load_saved_answers(db, owner)
-        uploaded = db.execute(
-            """SELECT id, filename, content_type, (file_bytes IS NOT NULL) AS has_file
-               FROM resume_uploads
-               WHERE owner_id = %s
-               ORDER BY uploaded_at DESC LIMIT 1""",
-            (owner,),
-        ).fetchone() or {}
-        auto_mode = prefs.get("automation_mode", "review")
-        paused_rows = db.execute(
-            """SELECT r.id, r.fields, r.answers, r.state, r.reason, j.company, j.title, j.locations
-               FROM application_dry_runs r
-               JOIN jobs j ON j.id = r.job_id
-               WHERE r.owner_id = %s AND r.state = 'needs_approval'
-               FOR UPDATE OF r""",
-            (owner,),
-        ).fetchall()
-        for run in paused_rows:
-            fields = list(run["fields"] or [])
-            if not fields:
-                continue
-            answers = dict(run["answers"] or {})
-            re_proposed = propose(
-                fields,
-                facts,
-                prefs,
-                details=details,
-                uploaded_resume=dict(uploaded),
-                job=dict(run),
-                saved_answers=saved_map,
-            )
-            changed = False
-            for idx, (orig, prop) in enumerate(zip(fields, re_proposed)):
-                fid = str(orig.get("id") or idx + 1)
-                if orig.get("type") == "file" and prop.get("attachment_ready") and not orig.get("attachment_ready"):
-                    orig["attachment_ready"] = True
-                    orig["attachment_filename"] = prop.get("attachment_filename")
-                    orig["source"] = prop.get("source")
-                    changed = True
-                elif prop.get("proposal") and (
-                    not (answers.get(fid) or "").strip()
-                    or (orig.get("source") in {None, "ai_copilot", "handoff_required"} and prop.get("source") not in {None, "ai_copilot", "handoff_required"})
-                ):
-                    answers[fid] = prop["proposal"]
-                    orig["proposal"] = prop["proposal"]
-                    orig["source"] = prop.get("source")
-                    changed = True
-            ok, auto_reason = is_autopilot_eligible(fields, answers)
-            next_state = "approved" if (ok and auto_mode == "autopilot") else "needs_approval"
-            next_reason = auto_reason if next_state == "approved" else (run["reason"] if ok else f"Autopilot paused: {auto_reason}")
-            if changed or next_state != run["state"] or next_reason != run["reason"]:
-                db.execute(
-                    """UPDATE application_dry_runs
-                       SET state = %s, reason = %s, fields = %s, answers = %s,
-                           review_version = review_version + 1, updated_at = now(),
-                           audit = audit || jsonb_build_array(jsonb_build_object('event', %s::text, 'detail', %s::text, 'at', now()))
-                       WHERE id = %s""",
-                    (
-                        next_state,
-                        next_reason,
-                        Jsonb(fields),
-                        Jsonb(answers),
-                        "autopilot_approved" if next_state == "approved" else "answers_rechecked",
-                        next_reason[:180],
-                        run["id"],
-                    ),
-                )
-                resolved_runs += 1
-                if next_state == "approved":
-                    promoted_runs += 1
-    return {"checked": len(paused_rows), "updated": resolved_runs, "approved": promoted_runs}
+    res = recheck_paused_runs_for_owner(owner)
+    if res is None:
+        raise HTTPException(409, "Approve a profile first")
+    return res
 
 
 @router.get("/blockers")

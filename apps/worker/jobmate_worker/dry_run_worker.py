@@ -613,11 +613,25 @@ def autopilot_enqueue(limit: int = 2) -> int:
     return total_queued
 
 
+def background_calibration_tick() -> None:
+    """Autonomously score newly ingested jobs, auto-calibrate empty seniority intent, and recheck paused runs."""
+    try:
+        from jobmate.user_intent import sync_owner_pipeline_background
+
+        with connect() as db:
+            owners = [r["id"] for r in db.execute("SELECT id FROM owner ORDER BY id").fetchall()]
+        for oid in owners:
+            sync_owner_pipeline_background(oid, full_rebuild=False)
+    except Exception as exc:
+        LOG.debug("Background calibration tick skipped: %s", exc)
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     workflow = build_workflow()
     failures = 0
     last_autopilot_check = 0.0
+    last_calibration_check = 0.0
     while True:
         try:
             run = claim()
@@ -630,6 +644,9 @@ def main():
             continue
         if run is None:
             now_mono = time.monotonic()
+            if now_mono - last_calibration_check >= 45:
+                last_calibration_check = now_mono
+                background_calibration_tick()
             if now_mono - last_autopilot_check >= 15:
                 last_autopilot_check = now_mono
                 try:

@@ -160,9 +160,25 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
               : undefined
         }
       >
+        <Pill tone="emerald">
+          Auto-synced ·{' '}
+          {facets?.intent?.target_seniorities?.length
+            ? facets.intent.target_seniorities.map(label).join(', ')
+            : 'Smart Fit'}
+        </Pill>
         <button
           type="button"
+          className="secondary"
+          onClick={() => setIntentOpen((o) => !o)}
+        >
+          <SlidersHorizontal className="inline h-3.5 w-3.5 mr-1" />
+          {intentOpen ? 'Hide Intent Override' : 'Customize Intent'}
+        </button>
+        <button
+          type="button"
+          className="quiet text-xs"
           disabled={busy}
+          title="Background workers sync automatically; click only for an immediate manual sweep"
           onClick={() =>
             act(() =>
               mutate(async () => {
@@ -171,37 +187,11 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
                   const result = await request('/api/matches/rebuild?after_id=' + cursor, 'POST');
                   cursor = result.next_after_id;
                 } while (cursor !== null);
-              }, 'Match refresh finished.')
+              }, 'Manual match & route sync finished.')
             )
           }
         >
-          <Icon name="refresh" /> Rebuild matches
-        </button>
-        <button
-          type="button"
-          className="secondary"
-          disabled={busy}
-          onClick={() =>
-            act(() =>
-              mutate(async () => {
-                let cursor = 0;
-                do {
-                  const result = await request('/api/routes/rebuild?after_id=' + cursor, 'POST');
-                  cursor = result.next_after_id;
-                } while (cursor !== null);
-              }, 'Application routes refreshed.')
-            )
-          }
-        >
-          Refresh routes
-        </button>
-        <button
-          type="button"
-          className="secondary"
-          onClick={() => setIntentOpen((o) => !o)}
-        >
-          <SlidersHorizontal className="inline h-3.5 w-3.5 mr-1" />
-          {intentOpen ? 'Hide Intent Brain' : 'Tune My Intent'}
+          <Icon name="refresh" /> Manual resync
         </button>
       </PanelBar>
 
@@ -334,13 +324,8 @@ export default function MatchesPanel({ initialMatchFilter, clearMatchFilter, ope
                       avoid_keywords: parseCsv(intentAvoidKw).slice(0, 25),
                       blocked_employers: parseCsv(intentBlockedCos).slice(0, 100),
                     });
-                    let cursor = 0;
-                    do {
-                      const page = await request('/api/matches/rebuild?after_id=' + cursor, 'POST');
-                      cursor = page.next_after_id;
-                    } while (cursor !== null);
                     setIntentOpen(false);
-                  }, 'Intent profile saved & all opportunities re-ranked.')
+                  }, 'Intent override saved — background engine is re-ranking matches live.')
                 )
               }
             >

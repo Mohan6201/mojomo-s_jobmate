@@ -10,6 +10,7 @@ from .db import connect
 from .dry_run_plan import compute_run_progress
 from .models import StrictModel
 from .tracking import TRANSITIONS, application_key, public_posting_url, validate_receipt, validate_transition
+from .user_intent import record_implicit_interest
 
 router = APIRouter(prefix="/api/applications", tags=["Application tracker"])
 Owner = Annotated[int, Depends(require_owner)]
@@ -216,6 +217,8 @@ def record_application(owner: Owner, data: ApplicationInput):
              receipt.excerpt if receipt else None, receipt.submitted_at if receipt else None, applied_on),
         ).fetchone()
         record_event(db, row, "Employer confirmation recorded" if receipt else None)
+        if data.job_id:
+            record_implicit_interest(db, owner, data.job_id)
         if receipt:
             suppress_duplicate_routes(db, owner, key)
         return row
