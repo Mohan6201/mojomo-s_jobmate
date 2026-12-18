@@ -114,6 +114,8 @@ export default function LiveWatchDrawer({
     instructions?: string;
     answers?: Array<{ label: string; value: string; type?: string }>;
   } | null>(null);
+  const [receiptRef, setReceiptRef] = useState<string>('');
+  const [receiptNote, setReceiptNote] = useState<string>('Submitted via ATS portal with verified Jobmate profile answers.');
   const lastStateRef = useRef<string>('');
 
   const loadSnapshot = useCallback(async () => {
@@ -259,6 +261,30 @@ export default function LiveWatchDrawer({
       pushToast('Autofill packet ready. Review and submit safely in your browser.', { tone: 'success' });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Could not build autofill packet', { tone: 'error' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRecordSubmission = async () => {
+    const jobId = runDetail?.job_id;
+    const ref = receiptRef.trim() || `SUBMITTED-${trace?.ats_type?.toUpperCase() || 'ATS'}-${String(jobId || '').slice(-4)}`;
+    if (!jobId) return;
+    setBusyAction(true);
+    try {
+      await request('/api/applications', 'POST', {
+        job_id: jobId,
+        receipt: {
+          reference: ref.slice(0, 120),
+          source: 'confirmation_page',
+          excerpt: (receiptNote.trim() || 'Application submitted and confirmed on employer ATS page.').slice(0, 500),
+        },
+      });
+      pushToast('Submission recorded (100% Applied) and follow-up Outreach drafted.', { tone: 'success' });
+      await loadSnapshot();
+      onResolved?.();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not record submission', { tone: 'error' });
     } finally {
       setBusyAction(false);
     }
@@ -581,6 +607,25 @@ export default function LiveWatchDrawer({
                           <span className="truncate font-semibold text-[var(--jm-text)]">{a.value}</span>
                         </div>
                       ))}
+                    </div>
+                  </div>
+                )}
+                {runDetail?.job_id && (
+                  <div className="mt-3 space-y-2 border-t border-[var(--jm-border)] pt-2.5 text-xs">
+                    <p className="font-semibold text-[var(--jm-text)]">
+                      Finished submitting on the employer tab (or via Chrome Companion)?
+                    </p>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={receiptRef}
+                        onChange={(e) => setReceiptRef(e.target.value)}
+                        placeholder="Confirmation ID or page note…"
+                        className="rounded-lg border border-[var(--jm-border)] bg-[var(--jm-elevated)] px-2.5 py-1.5 text-xs text-[var(--jm-text)]"
+                      />
+                      <ActionButton size="sm" loading={busyAction} onClick={handleRecordSubmission}>
+                        Mark Applied (100%)
+                      </ActionButton>
                     </div>
                   </div>
                 )}

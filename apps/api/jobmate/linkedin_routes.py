@@ -158,6 +158,45 @@ def _build_four_parts(
     return sections, model_used
 
 
+def refresh_linkedin_audit_if_stale(db, owner_id: int) -> bool:
+    """Keep LinkedIn 4-Part Audit synced with the latest verified Career Brain / profile revision."""
+    rev_row = db.execute(
+        "SELECT created_at FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
+        (owner_id,),
+    ).fetchone()
+    if not rev_row:
+        return False
+    audit_row = db.execute(
+        "SELECT updated_at FROM linkedin_profile_audits WHERE owner_id = %s ORDER BY updated_at DESC LIMIT 1",
+        (owner_id,),
+    ).fetchone()
+    if audit_row and audit_row["updated_at"] >= rev_row["created_at"]:
+        return False
+
+    truth = _candidate_truth(db, owner_id)
+    if not truth["skills"] and not truth["bullets"]:
+        return False
+    target_role = truth["roles"][0] if truth["roles"] else (truth["headline"] or "Engineering Role")
+    current_profile = {
+        "headline": truth["headline"],
+        "about": "",
+        "experience": "\n".join(truth["bullets"][:5]),
+        "skills": ", ".join(truth["skills"][:16]),
+    }
+    sections, _ = _build_four_parts(
+        target_role=target_role,
+        current_profile=current_profile,
+        truth=truth,
+        llm_cfg=None,
+    )
+    db.execute(
+        """INSERT INTO linkedin_profile_audits (owner_id, target_role, current_profile, sections)
+           VALUES (%s, %s, %s, %s)""",
+        (owner_id, target_role, Jsonb(current_profile), Jsonb(sections)),
+    )
+    return True
+
+
 @router.get("")
 def get_linkedin_studio(owner: Owner):
     with connect() as db:

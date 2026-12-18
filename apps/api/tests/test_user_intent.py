@@ -91,6 +91,21 @@ class UserIntentTests(unittest.TestCase):
         self.assertIn("https://m-s-r-portfolio.vercel.app", rendered["body"])
         self.assertIn("immediate onboarding (0 days notice)", rendered["body"].lower())
 
+    def test_infers_linux_systems_admin_when_resume_proves_linux_and_windows_infra(self):
+        roles = infer_roles_from_resume_text(
+            "AWS DevOps Engineer managing Linux and Windows Server infrastructure.",
+            [
+                {"kind": "skill", "value": "Linux"},
+                {"kind": "skill", "value": "Windows Server"},
+                {"kind": "skill", "value": "Hyper-V"},
+                {"kind": "skill", "value": "Active Directory"},
+                {"kind": "skill", "value": "AWS"},
+            ],
+            "DevOps Engineer",
+        )
+        self.assertIn("Linux Administrator", roles)
+        self.assertIn("Systems Administrator", roles)
+
 
 if __name__ == "__main__":
     unittest.main()

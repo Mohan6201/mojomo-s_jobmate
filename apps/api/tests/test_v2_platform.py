@@ -62,6 +62,19 @@ class V2PlatformTests(unittest.TestCase):
         self.assertEqual(neo[0]["title"], "Site Reliability Engineer (SRE)")
         self.assertEqual(neo[0]["locations"], ["Chennai, India"])
         self.assertEqual(neo[0]["apply_url"], "https://www.naukri.com/job-apply-agent?jobId=171226036320")
+        pro_nvite = _extract_jobs_from_email(
+            "Career Opportunity | AI Evaluation Engineer | Chennai",
+            "Naukri Pro Nvite <naukri@messages.naukri.com>",
+            '<a href="https://trk.naukri.com/l/click?redirectUrl=https%3A%2F%2Fwww.naukri.com%2Fjob-details-ai-evaluation-engineer-171226099999%3Fsrc%3Dnvite">View &amp; Apply</a>',
+            "",
+        )
+        self.assertEqual(len(pro_nvite), 1)
+        self.assertEqual(pro_nvite[0]["title"], "AI Evaluation Engineer")
+        self.assertEqual(pro_nvite[0]["locations"], ["Chennai, India"])
+        self.assertEqual(
+            pro_nvite[0]["apply_url"],
+            "https://www.naukri.com/job-details-ai-evaluation-engineer-171226099999",
+        )
         self.assertIsNone(_ats_for_url("http://insecure.example.com/jobs/1"))
 
     def test_oauth_callback_routes_have_no_double_prefix(self):

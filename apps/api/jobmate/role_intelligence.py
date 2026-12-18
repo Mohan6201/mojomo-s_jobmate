@@ -378,6 +378,13 @@ def infer_roles_from_resume_text(
             if ROLE_PHRASE_RE.search(part):
                 _add_candidate(part)
 
+    skill_blob = " ".join(
+        str(f.get("value") or "") for f in (facts or []) if f.get("kind") == "skill"
+    ).casefold()
+    if "linux" in skill_blob and any(k in skill_blob for k in ("windows server", "hyper-v", "active directory", "iis")):
+        _add_candidate("Linux Administrator")
+        _add_candidate("Systems Administrator")
+
     return found[:10]
 
 

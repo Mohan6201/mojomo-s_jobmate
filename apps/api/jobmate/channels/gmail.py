@@ -31,6 +31,8 @@ TRUSTED_JOB_HOSTS = {
     "in.linkedin.com": "linkedin",
     "www.naukri.com": "naukri",
     "naukri.com": "naukri",
+    "www.hirist.tech": "hirist",
+    "www.instahyre.com": "instahyre",
     "boards.greenhouse.io": "greenhouse",
     "job-boards.greenhouse.io": "greenhouse",
     "jobs.lever.co": "lever",
@@ -42,7 +44,7 @@ TRUSTED_JOB_HOSTS = {
 }
 
 ALERT_SENDER_RE = re.compile(
-    r"(linkedin|naukri|indeed|wellfound|angel\.co|glassdoor|instahyre|hirist)",
+    r"(linkedin|naukri|indeed|wellfound|angel\.co|glassdoor|instahyre|hirist|career opportunity|pro nvite)",
     re.IGNORECASE,
 )
 
@@ -57,12 +59,13 @@ def _ats_for_url(url: str) -> str | None:
     host = parsed.hostname.lower()
     if host in TRUSTED_JOB_HOSTS:
         path = parsed.path.lower()
+        query_low = parsed.query.lower()
         if "linkedin" in host and "/jobs/view" not in path and "/comm/jobs/view" not in path:
             return None
         if "naukri" in host:
-            if "job-listings" in path or "/jobs" in path:
+            if any(p in path for p in ("job-listings", "/jobs", "/job-details", "/jd/", "/recruiter", "/mailer")):
                 return TRUSTED_JOB_HOSTS[host]
-            if "job-apply-agent" in path and "jobid=" in parsed.query.lower():
+            if ("job-apply-agent" in path or "jobid=" in query_low) and "jobid=" in query_low:
                 return TRUSTED_JOB_HOSTS[host]
             return None
         return TRUSTED_JOB_HOSTS[host]
@@ -79,9 +82,9 @@ def _unwrap_tracking_url(url: str) -> str:
     except ValueError:
         return url
     host = (parsed.hostname or "").lower()
-    if host == "tr.naukri.com":
+    if host in {"tr.naukri.com", "trk.naukri.com"} or "naukri.com" in host or "linkedin.com" in host:
         for k, v in parse_qsl(parsed.query):
-            if k == "redirect" and v.startswith("https://"):
+            if k.lower() in {"redirect", "redirecturl", "redirect_url", "url", "target", "dest", "r"} and v.startswith("https://"):
                 return v
     return url
 
@@ -146,22 +149,28 @@ def _decode_header_text(raw: str | None) -> str:
     return " ".join(decoded.split())
 
 
-def _clean_alert_company_title(label: str, subject: str, ats: str) -> tuple[str, str]:
+def _clean_alert_company_title(label: str, subject: str, ats: str, sender: str = "") -> tuple[str, str]:
     default_co = "Naukri Alert" if ats == "naukri" else ("LinkedIn Alert" if ats == "linkedin" else "Job Alert")
+    sender_name = re.sub(r"\s*<[^>]+>\s*$", "", sender or "").strip().strip('"')
+    if sender_name and "@" not in sender_name and sender_name.lower() not in {"naukri", "linkedin", "indeed"}:
+        default_co = sender_name[:120]
     subj_clean = re.sub(
-        r"^(?:neo early alert|new job alerts?|jobs? matching):?\s*",
+        r"^(?:neo early alert|new job alerts?|jobs? matching|career opportunity\s*\||✉️\s*job\s*\|):?\s*",
         "",
         " ".join((subject or "").split()),
         flags=re.I,
     ).strip()
-    if not label or label.lower() in {"apply", "apply now", "view job", "see job", "get app"}:
+    if not label or label.lower() in {"apply", "apply now", "view job", "see job", "get app", "respond", "i am interested", "interested", "view & apply"}:
         m = re.match(r"^(.+?)\s+is\s+Hiring\s+for\s+(.+?)\.?$", subj_clean, re.I)
         if m:
             comp = m.group(1).strip()
             raw_title = re.sub(r"^hiring\s*\|\s*", "", m.group(2).strip(), flags=re.I)
             raw_title = raw_title.split("|")[0].strip()
             return (raw_title or subj_clean)[:240], comp[:180]
-        return (subj_clean or "Job Alert Role")[:240], default_co
+        # Handle "Senior Data Engineer - Remote in Bengaluru | Pro Nvite" or "Role | Chennai"
+        clean_title = subj_clean.split("|")[0].strip()
+        clean_title = re.sub(r"\s*-\s*(?:Remote|Hybrid|Onsite|based\s+in|in)\b.*$", "", clean_title, flags=re.I).strip()
+        return (clean_title or subj_clean or "Job Alert Role")[:240], default_co
 
     if " at " in label:
         parts = label.rsplit(" at ", 1)
@@ -194,7 +203,7 @@ def _extract_jobs_from_email(subject: str, sender: str, html_body: str, text_bod
                 continue
             seen.add(clean)
             raw_label = " ".join(anchor.get_text(" ", strip=True).split())
-            title, company = _clean_alert_company_title(raw_label, subject, ats)
+            title, company = _clean_alert_company_title(raw_label, subject, ats, sender)
             locs, workplace = _extract_alert_geo(f"{raw_label} {subject}", clean)
             candidates.append(
                 {
@@ -217,7 +226,7 @@ def _extract_jobs_from_email(subject: str, sender: str, html_body: str, text_bod
             if clean in seen:
                 continue
             seen.add(clean)
-            title, company = _clean_alert_company_title("", subject, ats)
+            title, company = _clean_alert_company_title("", subject, ats, sender)
             locs, workplace = _extract_alert_geo(subject, clean)
             candidates.append(
                 {
@@ -596,7 +605,7 @@ def sync_recruiter_inbox(db, owner_id: int) -> dict[str, Any]:
             f"{GMAIL_API_BASE}/messages",
             headers=headers,
             params={
-                "q": "(interview OR \"verification code\" OR \"security code\" OR otp OR recruiter OR application) newer_than:5d -from:jobalerts-noreply@linkedin.com -from:alert@naukri.com",
+                "q": "(interview OR \"verification code\" OR \"security code\" OR otp OR recruiter OR \"career opportunity\" OR \"pro nvite\" OR from:messages.naukri.com) newer_than:5d -from:jobalerts-noreply@linkedin.com -from:alert@naukri.com -from:donotreply@naukri.com",
                 "maxResults": 15,
             },
             timeout=12,
@@ -650,9 +659,25 @@ def sync_recruiter_inbox(db, owner_id: int) -> dict[str, Any]:
                 except Exception:
                     suggested_reply = ""
             if not suggested_reply:
-                suggested_reply = (
-                    f"Hello,\n\nThank you for your note regarding \"{subject}\". I am excited to speak further and am flexible for a call this week.\n\nBest regards,\n{sender_name}"
-                )
+                from ..user_intent import render_outreach_draft_content, build_career_brain
+                brain = build_career_brain(db, owner_id)
+                ident = brain["identity"]
+                locs = ", ".join((brain["prefs"].get("locations") or [])[:3])
+                links = [u for u in (ident.get("portfolio_url"), ident.get("github_url"), ident.get("linkedin_url")) if u]
+                suggested_reply = render_outreach_draft_content(
+                    "recruiter_reply_shortlist",
+                    sender=ident.get("name") or sender_name,
+                    headline=ident.get("headline") or "",
+                    years=ident.get("experience_years"),
+                    skills=ident.get("skills") or [],
+                    notice_days=ident.get("notice_days"),
+                    location_str=locs,
+                    domain_label=ident.get("domain_label") or "Engineering",
+                    achievement=(ident.get("top_achievements") or [""])[0],
+                    links_line=" · ".join(links[:2]),
+                    company=(matched_app["company"] if matched_app else re.sub(r"\s*<[^>]+>\s*$", "", sender).strip().strip('"')) or "your team",
+                    role_title=(matched_app["title"] if matched_app else subject[:120]),
+                )["body"]
         db.execute(
             """INSERT INTO job_alerts_inbox (owner_id, provider, external_message_id, sender, subject, parsed_count, received_at)
                VALUES (%s, 'gmail_inbox', %s, %s, %s, %s, %s)

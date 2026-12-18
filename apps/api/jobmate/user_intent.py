@@ -842,9 +842,61 @@ def sync_owner_pipeline_background(owner_id: int, *, full_rebuild: bool = False)
         recheck = recheck_paused_runs_for_owner(owner_id) or {}
         summary["rechecked"] = recheck.get("checked", 0)
         summary["approved"] = recheck.get("approved", 0)
+        with connect() as sync_db:
+            _sync_downstream_artifacts(sync_db, owner_id)
     except Exception as exc:
         LOG.warning("Background sync failed for owner %s: %s", owner_id, exc)
     return summary
+
+
+def _sync_downstream_artifacts(db, owner_id: int) -> None:
+    """Keep LinkedIn 4-part audit and top Resume Studio tailored drafts synced to Career Brain."""
+    try:
+        from .linkedin_routes import refresh_linkedin_audit_if_stale
+        refresh_linkedin_audit_if_stale(db, owner_id)
+    except Exception:
+        pass
+    try:
+        import json
+        from .resume_studio_routes import _draft_from_db, tailor_draft_to_job
+
+        inputs = current_inputs(db, owner_id)
+        if not inputs:
+            return
+        _, facts, prefs, _ = inputs
+        owner_row = db.execute("SELECT email FROM owner WHERE id = %s", (owner_id,)).fetchone()
+        base_draft = _draft_from_db(db, owner_id, (owner_row or {}).get("email", ""))
+        if not base_draft.get("skills"):
+            return
+        rows = db.execute(
+            """SELECT DISTINCT ON (r.job_id) r.job_id, j.company, j.title, j.locations, j.workplace, j.description
+               FROM application_dry_runs r
+               JOIN jobs j ON j.id = r.job_id
+               WHERE r.owner_id = %s AND r.state IN ('approved', 'needs_approval')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM saved_documents sd
+                     WHERE sd.owner_id = r.owner_id AND sd.kind = 'resume' AND sd.job_id = r.job_id
+                 )
+               ORDER BY r.job_id, r.updated_at DESC
+               LIMIT 3""",
+            (owner_id,),
+        ).fetchall()
+        for row in rows:
+            res = tailor_draft_to_job(
+                draft=base_draft,
+                facts=facts,
+                prefs=prefs,
+                job=dict(row),
+                llm_cfg=None,
+            )
+            payload_str = json.dumps({"template_id": "executive_devops", "draft": res["tailored_draft"]})
+            db.execute(
+                """INSERT INTO saved_documents (owner_id, kind, title, target_role, job_id, content, is_default)
+                   VALUES (%s, 'resume', %s, %s, %s, %s, false)""",
+                (owner_id, f"{row['company']} — {row['title']}"[:180], row["title"][:160], row["job_id"], payload_str),
+            )
+    except Exception:
+        pass
 
 
 def trigger_background_sync(owner_id: int, *, full_rebuild: bool = False) -> None:

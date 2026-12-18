@@ -108,7 +108,7 @@ def score_unscored_jobs():
 
 
 def poll_gmail_alerts_if_configured():
-    from .channels.gmail import sync_gmail_job_alerts
+    from .channels.gmail import sync_gmail_job_alerts, sync_recruiter_inbox
     from .vault import load_secret
 
     with connect() as db:
@@ -125,6 +125,10 @@ def poll_gmail_alerts_if_configured():
                     ingested_any = True
             except Exception:
                 LOG.warning("Background Gmail alert sync failed for owner %s", oid)
+            try:
+                sync_recruiter_inbox(db, oid)
+            except Exception:
+                LOG.warning("Background recruiter inbox sync failed for owner %s", oid)
         if ingested_any:
             db.execute("SELECT pg_notify('jobmate_ingest', 'gmail_alert')")
 
