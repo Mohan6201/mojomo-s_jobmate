@@ -555,8 +555,10 @@ def autopilot_enqueue(limit: int = 2) -> int:
                          WHERE t.owner_id = %s AND t.company_title_hash = job.company_title_hash AND t.receipt_ref IS NOT NULL
                      )
                    ORDER BY (COALESCE((m.components #> '{location,evidence,geography_matched}')::text, '') = 'true') DESC,
+                            (COALESCE((SELECT max(o.source_timestamp) FROM job_observations o WHERE o.job_id = job.id), job.first_seen_at) >= now() - interval '7 days') DESC,
                             (m.components #>> '{location,evidence,priority}')::int ASC NULLS LAST,
-                            m.score DESC NULLS LAST
+                            m.score DESC NULLS LAST,
+                            COALESCE((SELECT max(o.source_timestamp) FROM job_observations o WHERE o.job_id = job.id), job.first_seen_at) DESC
                    LIMIT %s""",
                 (REVISION, revision, digest, ALGORITHM, floor, oid, oid, max(remaining * 4, 12)),
             ).fetchall()

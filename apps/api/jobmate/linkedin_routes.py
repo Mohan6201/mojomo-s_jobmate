@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,6 +15,7 @@ from .llm import complete_json, complete_text, resolve_llm_config
 from .matches import current_inputs
 from .models import StrictModel
 from .profile_routes import load_effective_details
+from .scoring import ALIASES, SKILLS, contains, phrase
 from .security_routes import record_audit
 
 router = APIRouter(prefix="/api/linkedin-studio", tags=["LinkedIn 4-Part Optimizer"])
@@ -300,6 +302,233 @@ def approve_linkedin_section(owner: Owner, audit_id: UUID, data: ApproveSectionI
     return {"audit": updated}
 
 
+def build_resdex_report(db, owner_id: int) -> dict[str, Any]:
+    """Compute Naukri / Resdex recruiter-search visibility, live market skill taxonomy demand, and copy-ready optimization assets."""
+    inputs = current_inputs(db, owner_id)
+    facts = inputs[1] if inputs else []
+    prefs = inputs[2] if inputs else {}
+    details = load_effective_details(db, owner_id, facts)
+
+    approved_map: dict[str, str] = {}
+    for fact in facts:
+        if fact.get("kind") == "skill" and fact.get("value"):
+            for part in str(fact["value"]).split(","):
+                k = phrase(part)
+                if k:
+                    approved_map.setdefault(k, part.strip())
+    for raw in details.get("skills") or []:
+        if isinstance(raw, str) and raw.strip():
+            k = phrase(raw)
+            if k:
+                approved_map.setdefault(k, raw.strip())
+
+    catalog = {phrase(s): s for s in SKILLS}
+    catalog.update(approved_map)
+
+    if inputs:
+        revision, _, _, digest = inputs
+        job_rows = db.execute(
+            """SELECT j.title, j.description, j.locations
+               FROM job_matches m
+               JOIN jobs j ON j.id = m.job_id
+               WHERE m.profile_revision_id = %s AND m.preferences_hash = %s
+                 AND (j.locations::text ILIKE '%%India%%'
+                      OR j.locations::text ILIKE '%%Chennai%%'
+                      OR j.locations::text ILIKE '%%Bengaluru%%'
+                      OR j.locations::text ILIKE '%%Bangalore%%'
+                      OR j.workplace = 'remote')
+               ORDER BY COALESCE(m.score, 0) DESC, j.last_seen_at DESC
+               LIMIT 75""",
+            (revision, digest),
+        ).fetchall()
+    else:
+        job_rows = []
+
+    if not job_rows:
+        job_rows = db.execute(
+            """SELECT j.title, j.description, j.locations
+               FROM jobs j
+               WHERE j.locations::text ILIKE '%%India%%'
+                  OR j.locations::text ILIKE '%%Chennai%%'
+                  OR j.locations::text ILIKE '%%Bengaluru%%'
+                  OR j.locations::text ILIKE '%%Bangalore%%'
+                  OR j.workplace = 'remote'
+               ORDER BY j.last_seen_at DESC
+               LIMIT 75"""
+        ).fetchall()
+
+    demand_counts: dict[str, int] = {}
+    for jr in job_rows:
+        corpus = phrase(f"{jr.get('title') or ''} {str(jr.get('description') or '')[:4000]}")
+        matched_in_job: set[str] = set()
+        for key in catalog:
+            if contains(corpus, key) or any(target == key and contains(corpus, alias) for alias, target in ALIASES.items()):
+                matched_in_job.add(key)
+        for k in matched_in_job:
+            demand_counts[k] = demand_counts.get(k, 0) + 1
+
+    ranked_market = sorted(
+        demand_counts.items(),
+        key=lambda item: (-item[1], catalog.get(item[0], item[0])),
+    )
+    market_skills = [
+        {
+            "key": k,
+            "skill": catalog.get(k, k),
+            "jobs_count": cnt,
+            "in_profile": k in approved_map,
+        }
+        for k, cnt in ranked_market[:32]
+    ]
+
+    top_verified_ordered = [
+        item["skill"] for item in market_skills if item["in_profile"]
+    ]
+    for s in approved_map.values():
+        if s not in top_verified_ordered:
+            top_verified_ordered.append(s)
+    key_skills_30 = top_verified_ordered[:30]
+    high_call_gaps = [item for item in market_skills if not item["in_profile"] and item["jobs_count"] >= 2][:10]
+
+    notice_days = prefs.get("notice_days")
+    if notice_days is not None and int(notice_days) == 0:
+        notice_pts, notice_label = 25, "Immediate Joiner (0 days)"
+    elif notice_days is not None and int(notice_days) <= 15:
+        notice_pts, notice_label = 22, f"{notice_days} days notice"
+    elif notice_days is not None and int(notice_days) <= 30:
+        notice_pts, notice_label = 18, f"{notice_days} days notice"
+    else:
+        notice_pts, notice_label = 10, f"{notice_days} days" if notice_days is not None else "Not set in Settings"
+
+    top_market_keys = {item["key"] for item in market_skills[:18]}
+    covered_top = len(top_market_keys & approved_map.keys())
+    skill_pts = min(25, round((covered_top / max(1, len(top_market_keys))) * 25)) if market_skills else min(25, len(approved_map) * 2)
+
+    exp_years = details.get("experience_years") or next((f["value"] for f in facts if f.get("kind") == "experience_years"), "")
+    roles = list(prefs.get("target_roles") or [])
+    primary_role = (details.get("headline") or (roles[0] if roles else "DevOps & SRE Engineer")).strip()
+    top_stack = ", ".join(key_skills_30[:7])
+    loc_tag = "Chennai / BLR Hybrid"
+    notice_tag = "Immediate Joiner" if (notice_days is not None and int(notice_days) <= 7) else (f"{notice_days}d Notice" if notice_days is not None else "India")
+    exp_tag = f"{exp_years} Yrs" if exp_years else ""
+    headline_parts = [p for p in [primary_role, exp_tag, top_stack, f"{notice_tag} | {loc_tag}"] if p]
+    resdex_headline = " | ".join(headline_parts)[:250]
+
+    headline_pts = 20 if (primary_role and len(key_skills_30) >= 6 and exp_tag) else 14 if primary_role else 8
+
+    fresh_row = db.execute(
+        """SELECT GREATEST(
+               COALESCE((SELECT max(updated_at) FROM profile_details WHERE owner_id = %s), '1970-01-01'::timestamptz),
+               COALESCE((SELECT max(uploaded_at) FROM resume_uploads WHERE owner_id = %s), '1970-01-01'::timestamptz),
+               COALESCE((SELECT max(created_at) FROM profile_revisions WHERE owner_id = %s), '1970-01-01'::timestamptz)
+           ) AS last_touch""",
+        (owner_id, owner_id, owner_id),
+    ).fetchone()
+    age_days = 99
+    last_touch_iso = None
+    if fresh_row and fresh_row["last_touch"] and fresh_row["last_touch"].year > 1980:
+        last_touch_iso = fresh_row["last_touch"].isoformat()
+        age_days = max(0, (datetime.now(timezone.utc) - fresh_row["last_touch"]).days)
+    freshness_pts = 15 if age_days <= 2 else 11 if age_days <= 7 else 7 if age_days <= 14 else 3
+
+    links_ready = sum(1 for k in ("linkedin_url", "github_url", "portfolio_url") if (details.get(k) or "").strip())
+    loc_ready = bool((details.get("location") or "").strip())
+    links_pts = min(15, links_ready * 4 + (3 if loc_ready else 0))
+
+    total_score = min(100, notice_pts + skill_pts + headline_pts + freshness_pts + links_pts)
+
+    role_kw = quote((roles[0] if roles else "DevOps Engineer").replace("/", " "))
+    naukri_slug = "-".join((roles[0] if roles else "devops-sre-engineer").lower().split())[:48]
+    boolean_preview = (
+        '("AWS" OR "Amazon Web Services") AND ("Terraform" OR "IaC") AND '
+        '("Kubernetes" OR "EKS" OR "Docker") AND ("DevOps" OR "SRE")'
+    )
+
+    return {
+        "score": total_score,
+        "sampled_jobs": len(job_rows),
+        "dimensions": [
+            {"id": "notice", "label": "Notice Period Filter", "score": notice_pts, "max": 25, "detail": notice_label},
+            {"id": "skills", "label": "Exact Key-Skill Density", "score": skill_pts, "max": 25, "detail": f"{len(key_skills_30)}/30 tags · {covered_top}/{len(top_market_keys) or 1} top JD terms"},
+            {"id": "headline", "label": "Resdex Search Headline", "score": headline_pts, "max": 20, "detail": f"{len(resdex_headline)}/250 chars optimized"},
+            {"id": "freshness", "label": "Profile Freshness Boost", "score": freshness_pts, "max": 15, "detail": f"Updated {age_days}d ago (Naukri prefers ≤2d)" if last_touch_iso else "Touch freshness to surface higher"},
+            {"id": "links", "label": "Location & Links Clarity", "score": links_pts, "max": 15, "detail": f"{links_ready}/3 verified links · {details.get('location') or 'Location missing'}"},
+        ],
+        "resdex_headline": resdex_headline,
+        "key_skills_30": key_skills_30,
+        "key_skills_csv": ", ".join(key_skills_30),
+        "market_demand": market_skills[:20],
+        "high_call_gaps": high_call_gaps,
+        "boolean_query": boolean_preview,
+        "fresh_search_links": [
+            {"label": "Naukri Chennai (Past 24h)", "url": f"https://www.naukri.com/{naukri_slug}-jobs-in-chennai?jobAge=1"},
+            {"label": "Naukri Bengaluru Hybrid (Past 3d)", "url": f"https://www.naukri.com/{naukri_slug}-jobs-in-bengaluru?jobAge=3&wfhType=2"},
+            {"label": "LinkedIn Chennai (Past 24h)", "url": f"https://www.linkedin.com/jobs/search/?keywords={role_kw}&location=Chennai&f_TPR=r86400"},
+            {"label": "LinkedIn BLR Hybrid (Past 24h)", "url": f"https://www.linkedin.com/jobs/search/?keywords={role_kw}&location=Bengaluru&f_WT=3&f_TPR=r86400"},
+        ],
+        "last_touch_at": last_touch_iso,
+    }
+
+
+@router.get("/resdex")
+def read_resdex_optimizer(owner: Owner):
+    with connect() as db:
+        return build_resdex_report(db, owner)
+
+
+@router.post("/resdex/touch-freshness", dependencies=MUTATION)
+def touch_resdex_freshness(owner: Owner, request: Request):
+    with connect() as db:
+        det = load_effective_details(db, owner)
+        db.execute(
+            """INSERT INTO profile_details (
+                   owner_id, full_name, phone_country_code, phone_number, email,
+                   linkedin_url, github_url, portfolio_url, headline,
+                   current_role_title, current_company, experience_level,
+                   experience_years, experience_months, college, work_history,
+                   education_entries, skills, updated_at
+               ) VALUES (
+                   %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s,
+                   %s, %s, %s,
+                   %s, %s, %s, %s,
+                   %s, %s, now()
+               )
+               ON CONFLICT (owner_id) DO UPDATE SET
+                   full_name = COALESCE(NULLIF(profile_details.full_name, ''), excluded.full_name),
+                   email = COALESCE(NULLIF(profile_details.email, ''), excluded.email),
+                   headline = COALESCE(NULLIF(profile_details.headline, ''), excluded.headline),
+                   experience_years = COALESCE(profile_details.experience_years, excluded.experience_years),
+                   linkedin_url = COALESCE(NULLIF(profile_details.linkedin_url, ''), excluded.linkedin_url),
+                   github_url = COALESCE(NULLIF(profile_details.github_url, ''), excluded.github_url),
+                   portfolio_url = COALESCE(NULLIF(profile_details.portfolio_url, ''), excluded.portfolio_url),
+                   skills = CASE WHEN jsonb_array_length(profile_details.skills) = 0 THEN excluded.skills ELSE profile_details.skills END,
+                   updated_at = now()""",
+            (
+                owner,
+                det.get("full_name") or "",
+                det.get("phone_country_code") or "+91",
+                det.get("phone_number") or "",
+                det.get("email") or "",
+                det.get("linkedin_url") or "",
+                det.get("github_url") or "",
+                det.get("portfolio_url") or "",
+                det.get("headline") or "",
+                det.get("current_role_title") or "",
+                det.get("current_company") or "",
+                det.get("experience_level") or "",
+                det.get("experience_years"),
+                det.get("experience_months"),
+                det.get("college") or "",
+                Jsonb(det.get("work_history") or []),
+                Jsonb(det.get("education_entries") or []),
+                Jsonb(det.get("skills") or []),
+            ),
+        )
+        record_audit(db, owner, "resdex_freshness_boost", request=request)
+        return build_resdex_report(db, owner)
+
+
 @router.post("/{audit_id}/revert", dependencies=MUTATION)
 def revert_linkedin_section(owner: Owner, audit_id: UUID, data: RevertSectionIn):
     with connect() as db:
@@ -331,3 +560,230 @@ def revert_linkedin_section(owner: Owner, audit_id: UUID, data: RevertSectionIn)
             (Jsonb(sections), audit_id),
         ).fetchone()
     return {"audit": updated}
+
+
+def build_resdex_report(db, owner_id: int) -> dict[str, Any]:
+    """Compute Naukri / Resdex recruiter-search visibility, live market skill taxonomy demand, and copy-ready optimization assets."""
+    inputs = current_inputs(db, owner_id)
+    facts = inputs[1] if inputs else []
+    prefs = inputs[2] if inputs else {}
+    details = load_effective_details(db, owner_id, facts)
+
+    approved_map: dict[str, str] = {}
+    for fact in facts:
+        if fact.get("kind") == "skill" and fact.get("value"):
+            for part in str(fact["value"]).split(","):
+                k = phrase(part)
+                if k:
+                    approved_map.setdefault(k, part.strip())
+    for raw in details.get("skills") or []:
+        if isinstance(raw, str) and raw.strip():
+            k = phrase(raw)
+            if k:
+                approved_map.setdefault(k, raw.strip())
+
+    catalog = {phrase(s): s for s in SKILLS}
+    catalog.update(approved_map)
+
+    if inputs:
+        revision, _, _, digest = inputs
+        job_rows = db.execute(
+            """SELECT j.title, j.description, j.locations
+               FROM job_matches m
+               JOIN jobs j ON j.id = m.job_id
+               WHERE m.profile_revision_id = %s AND m.preferences_hash = %s
+                 AND (j.locations::text ILIKE '%%India%%'
+                      OR j.locations::text ILIKE '%%Chennai%%'
+                      OR j.locations::text ILIKE '%%Bengaluru%%'
+                      OR j.locations::text ILIKE '%%Bangalore%%'
+                      OR j.workplace = 'remote')
+               ORDER BY COALESCE(m.score, 0) DESC, j.last_seen_at DESC
+               LIMIT 75""",
+            (revision, digest),
+        ).fetchall()
+    else:
+        job_rows = []
+
+    if not job_rows:
+        job_rows = db.execute(
+            """SELECT j.title, j.description, j.locations
+               FROM jobs j
+               WHERE j.locations::text ILIKE '%%India%%'
+                  OR j.locations::text ILIKE '%%Chennai%%'
+                  OR j.locations::text ILIKE '%%Bengaluru%%'
+                  OR j.locations::text ILIKE '%%Bangalore%%'
+                  OR j.workplace = 'remote'
+               ORDER BY j.last_seen_at DESC
+               LIMIT 75"""
+        ).fetchall()
+
+    demand_counts: dict[str, int] = {}
+    for jr in job_rows:
+        corpus = phrase(f"{jr.get('title') or ''} {str(jr.get('description') or '')[:4000]}")
+        matched_in_job: set[str] = set()
+        for key in catalog:
+            if contains(corpus, key) or any(target == key and contains(corpus, alias) for alias, target in ALIASES.items()):
+                matched_in_job.add(key)
+        for k in matched_in_job:
+            demand_counts[k] = demand_counts.get(k, 0) + 1
+
+    ranked_market = sorted(
+        demand_counts.items(),
+        key=lambda item: (-item[1], catalog.get(item[0], item[0])),
+    )
+    market_skills = [
+        {
+            "key": k,
+            "skill": catalog.get(k, k),
+            "jobs_count": cnt,
+            "in_profile": k in approved_map,
+        }
+        for k, cnt in ranked_market[:32]
+    ]
+
+    top_verified_ordered = [
+        item["skill"] for item in market_skills if item["in_profile"]
+    ]
+    for s in approved_map.values():
+        if s not in top_verified_ordered:
+            top_verified_ordered.append(s)
+    key_skills_30 = top_verified_ordered[:30]
+    high_call_gaps = [item for item in market_skills if not item["in_profile"] and item["jobs_count"] >= 2][:10]
+
+    notice_days = prefs.get("notice_days")
+    if notice_days is not None and int(notice_days) == 0:
+        notice_pts, notice_label = 25, "Immediate Joiner (0 days)"
+    elif notice_days is not None and int(notice_days) <= 15:
+        notice_pts, notice_label = 22, f"{notice_days} days notice"
+    elif notice_days is not None and int(notice_days) <= 30:
+        notice_pts, notice_label = 18, f"{notice_days} days notice"
+    else:
+        notice_pts, notice_label = 10, f"{notice_days} days" if notice_days is not None else "Not set in Settings"
+
+    top_market_keys = {item["key"] for item in market_skills[:18]}
+    covered_top = len(top_market_keys & approved_map.keys())
+    skill_pts = min(25, round((covered_top / max(1, len(top_market_keys))) * 25)) if market_skills else min(25, len(approved_map) * 2)
+
+    exp_years = details.get("experience_years") or next((f["value"] for f in facts if f.get("kind") == "experience_years"), "")
+    roles = list(prefs.get("target_roles") or [])
+    primary_role = (details.get("headline") or (roles[0] if roles else "DevOps & SRE Engineer")).strip()
+    top_stack = ", ".join(key_skills_30[:7])
+    loc_tag = "Chennai / BLR Hybrid"
+    notice_tag = "Immediate Joiner" if (notice_days is not None and int(notice_days) <= 7) else (f"{notice_days}d Notice" if notice_days is not None else "India")
+    exp_tag = f"{exp_years} Yrs" if exp_years else ""
+    headline_parts = [p for p in [primary_role, exp_tag, top_stack, f"{notice_tag} | {loc_tag}"] if p]
+    resdex_headline = " | ".join(headline_parts)[:250]
+
+    headline_pts = 20 if (primary_role and len(key_skills_30) >= 6 and exp_tag) else 14 if primary_role else 8
+
+    fresh_row = db.execute(
+        """SELECT GREATEST(
+               COALESCE((SELECT max(updated_at) FROM profile_details WHERE owner_id = %s), '1970-01-01'::timestamptz),
+               COALESCE((SELECT max(uploaded_at) FROM resume_uploads WHERE owner_id = %s), '1970-01-01'::timestamptz),
+               COALESCE((SELECT max(created_at) FROM profile_revisions WHERE owner_id = %s), '1970-01-01'::timestamptz)
+           ) AS last_touch""",
+        (owner_id, owner_id, owner_id),
+    ).fetchone()
+    age_days = 99
+    last_touch_iso = None
+    if fresh_row and fresh_row["last_touch"] and fresh_row["last_touch"].year > 1980:
+        last_touch_iso = fresh_row["last_touch"].isoformat()
+        age_days = max(0, (datetime.now(timezone.utc) - fresh_row["last_touch"]).days)
+    freshness_pts = 15 if age_days <= 2 else 11 if age_days <= 7 else 7 if age_days <= 14 else 3
+
+    links_ready = sum(1 for k in ("linkedin_url", "github_url", "portfolio_url") if (details.get(k) or "").strip())
+    loc_ready = bool((details.get("location") or "").strip())
+    links_pts = min(15, links_ready * 4 + (3 if loc_ready else 0))
+
+    total_score = min(100, notice_pts + skill_pts + headline_pts + freshness_pts + links_pts)
+
+    role_kw = quote((roles[0] if roles else "DevOps Engineer").replace("/", " "))
+    naukri_slug = "-".join((roles[0] if roles else "devops-sre-engineer").lower().split())[:48]
+    boolean_preview = (
+        '("AWS" OR "Amazon Web Services") AND ("Terraform" OR "IaC") AND '
+        '("Kubernetes" OR "EKS" OR "Docker") AND ("DevOps" OR "SRE")'
+    )
+
+    return {
+        "score": total_score,
+        "sampled_jobs": len(job_rows),
+        "dimensions": [
+            {"id": "notice", "label": "Notice Period Filter", "score": notice_pts, "max": 25, "detail": notice_label},
+            {"id": "skills", "label": "Exact Key-Skill Density", "score": skill_pts, "max": 25, "detail": f"{len(key_skills_30)}/30 tags · {covered_top}/{len(top_market_keys) or 1} top JD terms"},
+            {"id": "headline", "label": "Resdex Search Headline", "score": headline_pts, "max": 20, "detail": f"{len(resdex_headline)}/250 chars optimized"},
+            {"id": "freshness", "label": "Profile Freshness Boost", "score": freshness_pts, "max": 15, "detail": f"Updated {age_days}d ago (Naukri prefers ≤2d)" if last_touch_iso else "Touch freshness to surface higher"},
+            {"id": "links", "label": "Location & Links Clarity", "score": links_pts, "max": 15, "detail": f"{links_ready}/3 verified links · {details.get('location') or 'Location missing'}"},
+        ],
+        "resdex_headline": resdex_headline,
+        "key_skills_30": key_skills_30,
+        "key_skills_csv": ", ".join(key_skills_30),
+        "market_demand": market_skills[:20],
+        "high_call_gaps": high_call_gaps,
+        "boolean_query": boolean_preview,
+        "fresh_search_links": [
+            {"label": "Naukri Chennai (Past 24h)", "url": f"https://www.naukri.com/{naukri_slug}-jobs-in-chennai?jobAge=1"},
+            {"label": "Naukri Bengaluru Hybrid (Past 3d)", "url": f"https://www.naukri.com/{naukri_slug}-jobs-in-bengaluru?jobAge=3&wfhType=2"},
+            {"label": "LinkedIn Chennai (Past 24h)", "url": f"https://www.linkedin.com/jobs/search/?keywords={role_kw}&location=Chennai&f_TPR=r86400"},
+            {"label": "LinkedIn BLR Hybrid (Past 24h)", "url": f"https://www.linkedin.com/jobs/search/?keywords={role_kw}&location=Bengaluru&f_WT=3&f_TPR=r86400"},
+        ],
+        "last_touch_at": last_touch_iso,
+    }
+
+
+@router.get("/resdex")
+def read_resdex_optimizer(owner: Owner):
+    with connect() as db:
+        return build_resdex_report(db, owner)
+
+
+@router.post("/resdex/touch-freshness", dependencies=MUTATION)
+def touch_resdex_freshness(owner: Owner, request: Request):
+    with connect() as db:
+        det = load_effective_details(db, owner)
+        db.execute(
+            """INSERT INTO profile_details (
+                   owner_id, full_name, phone_country_code, phone_number, email,
+                   linkedin_url, github_url, portfolio_url, headline,
+                   current_role_title, current_company, experience_level,
+                   experience_years, experience_months, college, work_history,
+                   education_entries, skills, updated_at
+               ) VALUES (
+                   %s, %s, %s, %s, %s,
+                   %s, %s, %s, %s,
+                   %s, %s, %s,
+                   %s, %s, %s, %s,
+                   %s, %s, now()
+               )
+               ON CONFLICT (owner_id) DO UPDATE SET
+                   full_name = COALESCE(NULLIF(profile_details.full_name, ''), excluded.full_name),
+                   email = COALESCE(NULLIF(profile_details.email, ''), excluded.email),
+                   headline = COALESCE(NULLIF(profile_details.headline, ''), excluded.headline),
+                   experience_years = COALESCE(profile_details.experience_years, excluded.experience_years),
+                   linkedin_url = COALESCE(NULLIF(profile_details.linkedin_url, ''), excluded.linkedin_url),
+                   github_url = COALESCE(NULLIF(profile_details.github_url, ''), excluded.github_url),
+                   portfolio_url = COALESCE(NULLIF(profile_details.portfolio_url, ''), excluded.portfolio_url),
+                   skills = CASE WHEN jsonb_array_length(profile_details.skills) = 0 THEN excluded.skills ELSE profile_details.skills END,
+                   updated_at = now()""",
+            (
+                owner,
+                det.get("full_name") or "",
+                det.get("phone_country_code") or "+91",
+                det.get("phone_number") or "",
+                det.get("email") or "",
+                det.get("linkedin_url") or "",
+                det.get("github_url") or "",
+                det.get("portfolio_url") or "",
+                det.get("headline") or "",
+                det.get("current_role_title") or "",
+                det.get("current_company") or "",
+                det.get("experience_level") or "",
+                det.get("experience_years"),
+                det.get("experience_months"),
+                det.get("college") or "",
+                Jsonb(det.get("work_history") or []),
+                Jsonb(det.get("education_entries") or []),
+                Jsonb(det.get("skills") or []),
+            ),
+        )
+        record_audit(db, owner, "resdex_freshness_boost", request=request)
+        return build_resdex_report(db, owner)

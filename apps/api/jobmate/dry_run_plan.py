@@ -18,6 +18,7 @@ PROFILE_LABELS = {
     "location (city)": "city", "city": "city", "current city": "city",
     "country": "country", "current country": "country", "current country of residence": "country",
     "country of residence": "country", "location (country)": "country",
+    "nationality": "nationality", "citizenship": "nationality",
     "current title": "headline", "current role": "headline", "headline": "headline", "current headline": "headline",
     "current company": "current_company", "current company (if applicable)": "current_company",
     "current employer": "current_company", "company": "current_company",
@@ -293,6 +294,11 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
         values["city"] = loc_raw
     if not values.get("country") and (prefs.get("nationality") or "").strip():
         values["country"] = prefs["nationality"].strip()
+    nat = (det.get("nationality") or prefs.get("nationality") or "").strip()
+    if not nat and (values.get("country") or "").casefold() in {"india", "in"}:
+        nat = "Indian"
+    if nat:
+        values["nationality"] = nat
 
     if det.get("headline") or det.get("current_role_title"):
         values["headline"] = det.get("headline") or det.get("current_role_title")
@@ -379,8 +385,10 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
                 kind = "website"
             elif "location" in lower and "city" in lower:
                 kind = "city"
-            elif "country of residence" in lower or lower == "country":
+            elif "country of residence" in lower or "which country do you" in lower or "passport country" in lower or lower == "country":
                 kind = "country"
+            elif "nationality" in lower:
+                kind = "nationality"
             elif any(w in lower for w in ("primary residence", "home address", "residential address", "current address")):
                 kind = "current_location"
             elif lower.startswith("name as per") or lower == "legal name":
@@ -391,7 +399,7 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
         source_kind = (
             "name" if kind in {"first_name", "last_name"}
             else "link" if kind in {"linkedin", "github", "website"}
-            else "profile_details" if kind in {"current_location", "city", "country", "headline", "current_company"}
+            else "profile_details" if kind in {"current_location", "city", "country", "nationality", "headline", "current_company"}
             else kind
         )
         adjustment = None
@@ -493,6 +501,13 @@ def propose(fields, facts, preferences=None, *, details=None, ai_helper=None, up
             elif "relocat" in lower and prefs.get("open_to_relocate") in {True, False}:
                 proposed = match_option(options, "yes" if prefs["open_to_relocate"] else "no")
                 source_kind = "saved_preference"
+            elif ("time zone" in lower or "timezone" in lower) and ((values.get("country") or "").casefold() == "india" or target_country == "IN"):
+                for tz_cand in ("IST", "UTC+05:30", "UTC+5:30", "Asia/Kolkata", "India"):
+                    matched_tz = match_option(options, tz_cand)
+                    if matched_tz is not None:
+                        proposed = matched_tz
+                        source_kind = "profile_details"
+                        break
             elif any(w in lower for w in ("are you based in", "are you located in")) and values.get("country"):
                 cand_c = values["country"].casefold()
                 listed = any(tok in lower for tok in ("india", cand_c))
@@ -572,7 +587,7 @@ def find_missing_required_fields(fields, answers) -> list[dict]:
         if ftype in {"file", "password", "hidden"}:
             continue
         src = field.get("source")
-        if src == "handoff_required" or (src == "ai_copilot" and field.get("required")):
+        if (src == "handoff_required" or src == "ai_copilot") and field.get("required"):
             missing.append(field)
         elif field.get("required") and not val:
             missing.append(field)
@@ -584,7 +599,7 @@ def is_autopilot_eligible(fields, answers) -> tuple[bool, str]:
         return False, "No inspectable form fields discovered"
     resolved_count = 0
     for field in fields:
-        if field.get("source") == "handoff_required":
+        if field.get("source") == "handoff_required" and field.get("required"):
             return False, f"Sensitive question requires manual review: {field.get('label')}"
         if field.get("source") == "ai_copilot" and field.get("required"):
             return False, f"AI-drafted answer requires review: {field.get('label')}"

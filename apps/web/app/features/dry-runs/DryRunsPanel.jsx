@@ -679,13 +679,17 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
                               <Pill
                                 tone={
                                   field.source === 'handoff_required'
-                                    ? 'rose'
+                                    ? field.required
+                                      ? 'rose'
+                                      : 'neutral'
                                     : String(field.source).startsWith('ai_copilot')
                                       ? 'amber'
                                       : 'emerald'
                                 }
                               >
-                                {label(field.source)}
+                                {field.source === 'handoff_required' && !field.required
+                                  ? 'Optional · Employer Site'
+                                  : label(field.source)}
                               </Pill>
                             )}
                           </span>
@@ -696,7 +700,11 @@ export default function DryRunsPanel({ initialDryRunFilter, clearDryRunFilter, o
                                 : `Upload ${field.attachment_filename || 'your résumé'} on employer site (re-upload PDF in Résumé Studio for auto-attach).`}
                             </span>
                           ) : ['password', 'hidden'].includes(field.type) || field.source === 'handoff_required' ? (
-                            <span className="block text-[11px] text-[var(--jm-muted)]">Complete directly on employer site.</span>
+                            <span className="block text-[11px] text-[var(--jm-muted)]">
+                              {field.source === 'handoff_required' && !field.required
+                                ? 'Optional voluntary disclosure — does not block approval; complete on employer site only if desired.'
+                                : 'Complete directly on employer site.'}
+                            </span>
                           ) : field.options?.length ? (
                             <select
                               name={field.id}

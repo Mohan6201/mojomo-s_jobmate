@@ -173,18 +173,24 @@ def _resume_enrichment(db, owner_id: int) -> dict:
 
 
 def load_effective_details(db, owner_id: int, facts: list[dict] | None = None) -> dict:
-    """Return saved structured details, falling back to facts hydration and uploaded résumé header/links."""
+    """Return saved structured details, merging missing fields from facts hydration and uploaded résumé."""
+    if facts is None:
+        rev = db.execute(
+            "SELECT facts FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
+            (owner_id,),
+        ).fetchone()
+        facts = rev["facts"] if rev else []
+    hydrated = hydrate_from_facts(facts or [])
+
     row = db.execute("SELECT * FROM profile_details WHERE owner_id = %s", (owner_id,)).fetchone()
     if row:
         details = {k: v for k, v in row.items() if k not in {"owner_id", "updated_at"}}
+        for k, v in hydrated.items():
+            cur = details.get(k)
+            if (cur is None or cur == "" or cur == []) and v not in (None, "", []):
+                details[k] = v
     else:
-        if facts is None:
-            rev = db.execute(
-                "SELECT facts FROM profile_revisions WHERE owner_id = %s ORDER BY id DESC LIMIT 1",
-                (owner_id,),
-            ).fetchone()
-            facts = rev["facts"] if rev else []
-        details = hydrate_from_facts(facts or [])
+        details = hydrated
 
     enrich = _resume_enrichment(db, owner_id)
     for key in ("linkedin_url", "github_url", "portfolio_url", "location"):

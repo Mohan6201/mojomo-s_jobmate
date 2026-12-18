@@ -128,10 +128,16 @@ class DryRunPlanTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("2 field(s)", reason)
 
-        with_sensitive = verified_fields + [
+        with_optional_eeo = verified_fields + [
             {"id": "3", "label": "Veteran Status", "type": "select", "required": False, "source": "handoff_required"}
         ]
-        ok_sens, _ = is_autopilot_eligible(with_sensitive, {"1": "Mohan", "2": "mohan@example.com"})
+        ok_opt, _ = is_autopilot_eligible(with_optional_eeo, {"1": "Mohan", "2": "mohan@example.com"})
+        self.assertTrue(ok_opt)
+
+        with_required_eeo = verified_fields + [
+            {"id": "3", "label": "Preferred Pronoun", "type": "text", "required": True, "source": "handoff_required"}
+        ]
+        ok_sens, _ = is_autopilot_eligible(with_required_eeo, {"1": "Mohan", "2": "mohan@example.com"})
         self.assertFalse(ok_sens)
 
         with_ai_req = verified_fields + [
@@ -326,6 +332,8 @@ class DryRunPlanTests(unittest.TestCase):
             {"label": "Are you based in the UK, Germany, Sweden, Spain or Ireland?", "type": "select", "required": True, "options": ["Yes", "No"]},
             {"label": "Have you previously been employed by Okta, Inc. or any of its subsidiaries in the past?", "type": "select", "required": True, "options": ["Yes", "No"]},
             {"label": "Will you now or in the future require sponsorship for employment visa status?", "type": "text", "required": True},
+            {"label": "Nationality", "type": "text", "required": True},
+            {"label": "Veteran Status", "type": "text", "required": False},
         ]
         proposals = propose(
             fields,
@@ -357,6 +365,8 @@ class DryRunPlanTests(unittest.TestCase):
         self.assertEqual(by_label["Are you based in the UK, Germany, Sweden, Spain or Ireland?"]["proposal"], "No")
         self.assertEqual(by_label["Have you previously been employed by Okta, Inc. or any of its subsidiaries in the past?"]["proposal"], "No")
         self.assertEqual(by_label["Will you now or in the future require sponsorship for employment visa status?"]["proposal"], "No")
+        self.assertEqual(by_label["Nationality"]["proposal"], "Indian")
+        self.assertEqual(by_label["Veteran Status"]["source"], "handoff_required")
         answers = {p["id"]: p["proposal"] for p in proposals if p.get("proposal")}
         self.assertEqual(find_missing_required_fields(proposals, answers), [])
         ok, _ = is_autopilot_eligible(proposals, answers)

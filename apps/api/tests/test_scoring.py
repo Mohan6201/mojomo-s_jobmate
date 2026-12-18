@@ -183,3 +183,9 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(hybrid_desc["blockers"], [])
         global_rem = score_job(profile, prefs, job("AWS Prometheus", locations=("Anywhere in the World",), workplace="remote"))
         self.assertNotIn("location_or_work_mode_conflict", global_rem["blockers"])
+
+    def test_resdex_boolean_skill_synonyms_match_accurately(self):
+        profile = [fact("skill", "Kubernetes"), fact("skill", "Terraform"), fact("skill", "CI/CD"), fact("skill", "GitHub Actions")]
+        result = score_job(profile, {"target_roles": ["DevOps Engineer"]}, job("Looking for K8s, IaC, Continuous Integration, and GH Actions.", workplace="remote", locations=("India",)))
+        matched = set(result["components"]["skills"]["evidence"]["matched_approved"])
+        self.assertEqual(matched, {"Kubernetes", "Terraform", "CI/CD", "GitHub Actions"})
