@@ -242,7 +242,9 @@ def rankings(
     }.get(
         sort,
         "(feedback_signal = 'interested') DESC NULLS LAST, "
+        "(blockers = '[]'::jsonb) DESC, "
         "(matched_roles <> '[]'::jsonb) DESC, (location_matched) DESC, "
+        "(jsonb_array_length(matched_skills) >= 2) DESC, "
         "(components #>> '{location,evidence,priority}')::int ASC NULLS LAST, "
         "score DESC NULLS LAST, jsonb_array_length(matched_skills) DESC, coverage DESC, job_id",
     )

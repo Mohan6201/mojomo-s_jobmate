@@ -10,22 +10,23 @@ from .locations import countries_of, geography_match, location_key
 from .resume import estimate_experience_months
 from .roles import matching_targets
 
-ALGORITHM = "match-v3:hashed-token-bigrams-1024-v1"
+ALGORITHM = "match-v4:aws-domain-aware-v2"
 WEIGHTS = {"embedding": 25, "skills": 25, "title": 15, "experience": 15,
            "location": 15, "salary": 5}
 WORD = re.compile(r"[a-z0-9]+(?:[+#]+)?", re.I)
 STOP = set("a an and are as at be for from in is it of on or that the to with you your".split())
 SKILLS = (
-    "AKS", "ALB", "Ansible", "Argo Rollouts", "ArgoCD", "AWS", "Azure", "Azure DevOps",
-    "Bash", "Bitbucket", "Boto3", "CI/CD", "CloudFormation", "CloudFront", "CloudWatch",
-    "Datadog", "DevSecOps", "Docker", "EC2", "ECS", "EKS", "FastAPI", "Fargate",
-    "FinOps", "GCP", "Git", "GitHub Actions", "GitLab CI", "GKE", "Golang", "Grafana",
-    "HAProxy", "Helm", "IAM", "Istio", "Java", "Jenkins", "Kafka", "Kubernetes",
-    "Kustomize", "Linux", "Loki", "Microservices", "MySQL", "New Relic", "Nginx",
-    "Node.js", "OpenShift", "OpenTelemetry", "PagerDuty", "PostgreSQL", "Prometheus",
-    "Python", "RabbitMQ", "RDS", "React", "Redis", "REST API", "Route 53", "S3",
-    "Secrets Manager", "Snowflake", "SonarQube", "Splunk", "SQL", "Terraform",
-    "Terragrunt", "Trivy", "TypeScript", "Vault", "VPC", "Windows Server",
+    "ACM", "AKS", "ALB", "Ansible", "Argo Rollouts", "ArgoCD", "Aurora", "AWS", "Azure",
+    "Azure DevOps", "Bash", "Bitbucket", "Boto3", "CI/CD", "CloudFormation", "CloudFront",
+    "CloudWatch", "CodeBuild", "CodeCommit", "CodePipeline", "Datadog", "DevSecOps",
+    "Docker", "DynamoDB", "EC2", "ECR", "ECS", "EKS", "FastAPI", "Fargate", "FinOps",
+    "GCP", "Git", "GitHub Actions", "GitLab CI", "GKE", "Golang", "Grafana", "HAProxy",
+    "Helm", "IAM", "Istio", "Java", "Jenkins", "Kafka", "Kubernetes", "Kustomize",
+    "Lambda", "Linux", "Loki", "Microservices", "MySQL", "New Relic", "Nginx", "Node.js",
+    "OpenShift", "OpenTelemetry", "PagerDuty", "PostgreSQL", "Prometheus", "Python",
+    "RabbitMQ", "RDS", "React", "Redis", "REST API", "Route 53", "S3", "Secrets Manager",
+    "Snowflake", "SonarQube", "Splunk", "SQL", "Terraform", "Terragrunt", "Trivy",
+    "TypeScript", "Vault", "VPC", "Windows Server",
 )
 ALIASES = {
     "amazon web services": "aws",
@@ -35,6 +36,7 @@ ALIASES = {
     "application load balancer": "alb",
     "aws secrets manager": "secrets manager",
     "amazon route 53": "route 53",
+    "route 53 dns records": "route 53",
     "amazon s3": "s3",
     "aws ec2": "ec2",
     "amazon ecs": "ecs",
@@ -48,6 +50,8 @@ ALIASES = {
     "aws codebuild": "codebuild",
     "aws codecommit": "codecommit",
     "amazon ecr": "ecr",
+    "aws acm": "acm",
+    "aws certificate manager": "acm",
     "google cloud": "gcp",
     "google cloud platform": "gcp",
     "google kubernetes engine": "gke",
@@ -64,8 +68,10 @@ ALIASES = {
     "continuous integration": "ci cd",
     "gh actions": "github actions",
     "gitlab ci cd": "gitlab ci",
+    "shell": "bash",
     "shell scripting": "bash",
     "linux administration": "linux",
+    "linux admin": "linux",
     "ecs fargate": "fargate",
     "aws lambda": "lambda",
     "site reliability engineer": "sre",
@@ -76,6 +82,13 @@ ALIASES = {
     "remote india": "india",
     "united states": "usa",
 }
+AWS_SIGNALS = {
+    "aws", "ec2", "ecs", "eks", "fargate", "iam", "rds", "s3", "codepipeline",
+    "codebuild", "codecommit", "cloudwatch", "cloudfront", "route 53", "alb",
+    "vpc", "lambda", "secrets manager", "ecr", "aurora", "dynamodb", "acm",
+}
+AZURE_SIGNALS = {"azure", "azure devops", "aks"}
+GCP_SIGNALS = {"gcp", "gke"}
 LEVELS = {"intern": 0, "junior": 1, "associate": 1, "mid": 2,
           "senior": 3, "staff": 4, "principal": 5, "lead": 4}
 YEARS = r"(\d{1,2}(?:\.\d{1,2})?)"
@@ -207,21 +220,46 @@ def skill_component(profile, description):
                 "mentioned_without_approval": [catalog[key] for key in missing]}
     if not recognized:
         val = None
-    elif len(recognized) == 1:
-        val = 0.75 if matched else 0.0
+    elif not matched:
+        val = 0.0
+    elif len(matched) == 1:
+        val = min(0.55, 1.0 / (len(recognized) + 0.8)) if len(recognized) <= 2 else len(matched) / (len(recognized) + 1.0)
     else:
-        val = len(matched) / len(recognized)
+        depth_bonus = min(0.14, 0.02 * max(0, len(matched) - 3))
+        val = min(1.0, (len(matched) / len(recognized)) + depth_bonus)
     return component("skills", val, evidence)
 
 
-def title_component(title, preferences):
+def infer_preferred_clouds(profile, preferences) -> set[str]:
+    explicit = set()
+    for role in (preferences.get("target_roles") or []):
+        role_low = f" {phrase(str(role))} "
+        for cloud in ("aws", "azure", "gcp"):
+            if f" {cloud} " in role_low:
+                explicit.add(cloud)
+    if explicit:
+        return explicit
+    skill_keys = {phrase(f["value"]) for f in profile if f.get("kind") == "skill" and f.get("value")}
+    aws_hits = len(skill_keys & AWS_SIGNALS)
+    azure_hits = len(skill_keys & AZURE_SIGNALS)
+    gcp_hits = len(skill_keys & GCP_SIGNALS)
+    if aws_hits >= 2 and azure_hits == 0 and gcp_hits == 0:
+        return {"aws"}
+    if azure_hits >= 2 and aws_hits == 0 and gcp_hits == 0:
+        return {"azure"}
+    if gcp_hits >= 2 and aws_hits == 0 and azure_hits == 0:
+        return {"gcp"}
+    return set()
+
+
+def title_component(title, preferences, *, preferred_clouds=None):
     target_roles = preferences.get("target_roles", [])
     if not target_roles:
         return component("title", None, {"title": title})
     job_words = set(tokens(phrase(title)))
     job_levels = sorted(LEVELS[word] for word in job_words if word in LEVELS)
     job_role = job_words - LEVELS.keys()
-    matched_roles = matching_targets(title, target_roles)
+    matched_roles = matching_targets(title, target_roles, preferred_clouds=preferred_clouds)
     best = (-1, "")
     for role in target_roles:
         wanted = set(tokens(phrase(role)))
@@ -259,7 +297,9 @@ def _infer_workplace(workplace, offered, description):
         return "hybrid"
     if re.search(r"\b(?:fully\s+remote|remote[-\s]?first|100%\s+remote|work\s+from\s+home)\b", desc, re.I):
         return "remote"
-    if re.search(r"\b(?:work\s*(?:mode|type|model|arrangement)\s*[:\-]\s*on[- ]?site|100%\s+on[- ]?site|on[- ]?site\s+only)\b", desc, re.I):
+    if re.search(r"\b(?:work\s*(?:mode|type|model|arrangement)\s*[:\-]\s*on[- ]?site|100%\s+on[- ]?site|on[- ]?site\s+only|in[- ]?office)\b", desc, re.I):
+        return "onsite"
+    if any(re.search(r"\bin[- ]?office\b", val, re.I) for val in offered):
         return "onsite"
     return None
 
@@ -277,7 +317,14 @@ def location_component(job, preferences):
             if mapped:
                 allowed_countries.add(mapped)
     mode_check = workplace in modes if modes and workplace else None
-    geographic_check = geography_match(offered, wanted, workplace, allowed_countries=allowed_countries)
+    geographic_check = geography_match(
+        offered,
+        wanted,
+        workplace,
+        allowed_countries=allowed_countries,
+        title=job.get("title", ""),
+        description=job.get("description", ""),
+    )
     checks = [value for value in (mode_check, geographic_check) if value is not None]
     incomplete = bool(modes and mode_check is None or wanted and geographic_check is None)
     score = 0. if False in checks else 1. if checks and not incomplete else None
@@ -285,10 +332,19 @@ def location_component(job, preferences):
                 "preferred_modes": modes, "geography_matched": geographic_check, "mode_matched": mode_check}
     priorities = preferences.get("location_priorities", [])
     if priorities:
+        if score == 0.:
+            return component("location", 0., evidence)
         outcomes = []
         matched_office_ranks: list[tuple[int, dict]] = []
         for rank, pair in enumerate(priorities, 1):
-            geo = geography_match(offered, [pair["location"]], workplace, allowed_countries=allowed_countries)
+            geo = geography_match(
+                offered,
+                [pair["location"]],
+                workplace,
+                allowed_countries=allowed_countries,
+                title=job.get("title", ""),
+                description=job.get("description", ""),
+            )
             mode = workplace == pair["mode"] if workplace else None
             if geo is True and mode is True:
                 weighted = max(0.75, 1.0 - 0.05 * (rank - 1))
@@ -305,7 +361,7 @@ def location_component(job, preferences):
             evidence.update(priority=rank, preferred_pair=pair, geography_matched=True, mode_matched=True, inferred_office=True)
             return component("location", weighted, evidence)
         score = None if None in outcomes else 0.
-        evidence.update(priority=None, geography_matched=None, mode_matched=None)
+        evidence.update(priority=None)
     return component("location", score, evidence)
 
 
@@ -353,12 +409,13 @@ def score_job(profile, preferences, job):
     job_text = job["title"] + " " + job["description"]
     raw_cos = cosine(vector(profile_text), vector(job_text))
     emb_val = None if raw_cos is None else min(1.0, raw_cos / 0.22)
+    preferred_clouds = infer_preferred_clouds(profile, preferences)
     components = {
         "embedding": component("embedding", emb_val,
                                {"encoder": "hashed-token-bigrams-1024-v1",
                                 "raw_cosine": None if raw_cos is None else round(raw_cos, 4)}),
         "skills": skill_component(profile, job_text),
-        "title": title_component(job["title"], preferences),
+        "title": title_component(job["title"], preferences, preferred_clouds=preferred_clouds),
         "experience": experience_component(profile, job["description"]),
         "location": location_component(job, preferences),
         "salary": salary_component(job["description"], preferences),
@@ -366,6 +423,15 @@ def score_job(profile, preferences, job):
     known = [item for item in components.values() if item["value"] is not None]
     coverage = sum(item["weight"] for item in known)
     score = round(100 * sum(item["value"] * item["weight"] for item in known) / coverage) if coverage else None
+    approved_skill_count = sum(1 for fact in profile if fact.get("kind") == "skill" and fact.get("value"))
+    if (
+        score is not None
+        and approved_skill_count >= 3
+        and components["skills"]["value"] is None
+        and not components["skills"]["evidence"]["matched_approved"]
+    ):
+        # Prevent thin 1-2 sentence alert stubs with zero technical overlap from outscoring real matched JDs.
+        score = min(score, 52)
     blockers = []
     if components["location"]["value"] == 0:
         blockers.append("location_or_work_mode_conflict")
@@ -400,6 +466,16 @@ def score_job(profile, preferences, job):
         matched_norm = {phrase(m) for m in matched}
         if not any(contains(job_corpus, mh) or mh in matched_norm for mh in must_haves):
             blockers.append("missing_must_have_skill")
+    if preferred_clouds:
+        title_norm = phrase(job["title"])
+        title_clouds = {c for c in ("aws", "azure", "gcp") if contains(title_norm, c) or (c == "azure" and contains(title_norm, "azure devops")) or (c == "gcp" and contains(title_norm, "gke"))}
+        desc_has_aws = any(contains(job_corpus, sig) for sig in AWS_SIGNALS)
+        desc_has_azure = any(contains(job_corpus, sig) for sig in AZURE_SIGNALS)
+        desc_has_gcp = any(contains(job_corpus, sig) for sig in GCP_SIGNALS)
+        if title_clouds and title_clouds.isdisjoint(preferred_clouds):
+            blockers.append("cloud_provider_mismatch")
+        elif "aws" in preferred_clouds and (desc_has_azure or desc_has_gcp) and not desc_has_aws:
+            blockers.append("cloud_provider_mismatch")
 
     rationale = (f"Approved skills found: {', '.join(matched)[:250]}." if matched
                  else "No approved skill overlap was verified.")

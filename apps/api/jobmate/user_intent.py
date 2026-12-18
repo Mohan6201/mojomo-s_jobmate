@@ -14,8 +14,9 @@ from .dry_run_plan import is_autopilot_eligible, propose
 from .matches import current_inputs, rebuild, rebuild_unscored
 from .models import Preferences
 from .profile_hydration import load_effective_details
+from .resume import extract_candidates
 from .routes_store import rebuild_routes
-from .scoring import CANONICAL_CATEGORIES
+from .scoring import ALGORITHM, CANONICAL_CATEGORIES, phrase
 
 LOG = logging.getLogger("jobmate.user_intent")
 
@@ -62,20 +63,92 @@ def infer_categories_from_profile(
         role_hits = sum(3 for kw in keywords if kw in role_text)
         skill_hits = sum(1 for kw in keywords if kw in skill_text)
         total = role_hits + min(4, skill_hits)
-        if total >= 3:
+        if total >= 3 and (role_hits >= 3 or skill_hits >= 3):
             scored.append((total, cat_name))
     scored.sort(key=lambda item: -item[0])
+    if len(scored) >= 2 and scored[0][0] >= scored[1][0] * 2:
+        return [scored[0][1]]
     return [cat for _, cat in scored[:2]]
 
 
+def _sync_missing_resume_skills(db, owner_id: int, facts: list[dict]) -> bool:
+    """One-time backfill of explicit Skills-section items when an older parser missed headings."""
+    ru = db.execute(
+        """SELECT id, candidates, extracted_text
+           FROM resume_uploads
+           WHERE owner_id = %s
+           ORDER BY uploaded_at DESC LIMIT 1""",
+        (owner_id,),
+    ).fetchone()
+    if not ru or not ru.get("extracted_text"):
+        return False
+    existing_cands = list(ru.get("candidates") or [])
+    if any(isinstance(c, dict) and c.get("kind") == "skill" for c in existing_cands):
+        return False
+
+    fresh_candidates = extract_candidates(str(ru["extracted_text"]))
+    resume_skills = [c for c in fresh_candidates if c.get("kind") == "skill" and str(c.get("value") or "").strip()]
+    if not resume_skills:
+        return False
+
+    db.execute(
+        "UPDATE resume_uploads SET candidates = %s WHERE id = %s",
+        (Jsonb(fresh_candidates), ru["id"]),
+    )
+    existing_norm = {
+        phrase(str(f.get("value") or ""))
+        for f in facts
+        if f.get("kind") == "skill" and str(f.get("value") or "").strip()
+    }
+    added_skills: list[dict] = []
+    for cand in resume_skills:
+        val = str(cand["value"]).strip()
+        key = phrase(val)
+        if key and key not in existing_norm:
+            existing_norm.add(key)
+            added_skills.append(
+                {
+                    "kind": "skill",
+                    "value": val,
+                    "source": "resume_skills_sync",
+                    "evidence": str(cand.get("evidence") or val)[:300],
+                }
+            )
+    if not added_skills:
+        return False
+
+    merged_facts = list(facts) + added_skills
+    db.execute(
+        "INSERT INTO profile_revisions (owner_id, facts) VALUES (%s, %s)",
+        (owner_id, Jsonb(merged_facts)),
+    )
+    pd_row = db.execute("SELECT skills FROM profile_details WHERE owner_id = %s", (owner_id,)).fetchone()
+    if pd_row is not None:
+        pd_skills = list(pd_row.get("skills") or [])
+        pd_norm = {phrase(str(s)) for s in pd_skills}
+        for item in added_skills:
+            if phrase(item["value"]) not in pd_norm:
+                pd_norm.add(phrase(item["value"]))
+                pd_skills.append(item["value"])
+        db.execute(
+            "UPDATE profile_details SET skills = %s, updated_at = now() WHERE owner_id = %s",
+            (Jsonb(pd_skills), owner_id),
+        )
+    return True
+
+
 def auto_calibrate_user_intent(db, owner_id: int) -> dict[str, Any]:
-    """Silently calibrate unconfigured seniority bounds from verified résumé/profile facts."""
+    """Silently sync missed résumé skills and calibrate unconfigured intent from verified facts."""
     inputs = current_inputs(db, owner_id)
     if inputs is None:
         return {"calibrated": False}
     _, facts, prefs, _ = inputs
-    if prefs.get("target_seniorities"):
-        return {"calibrated": False, "reason": "already_set"}
+
+    skills_synced = _sync_missing_resume_skills(db, owner_id, facts)
+    if skills_synced:
+        refreshed = current_inputs(db, owner_id)
+        if refreshed is not None:
+            _, facts, prefs, _ = refreshed
 
     details = load_effective_details(db, owner_id, facts)
     raw_years = details.get("experience_years")
@@ -86,19 +159,38 @@ def auto_calibrate_user_intent(db, owner_id: int) -> dict[str, Any]:
     except (TypeError, ValueError):
         years = None
 
-    inferred_sen = infer_seniorities_from_profile(years, prefs.get("target_roles") or [])
-    if not inferred_sen:
-        return {"calibrated": False}
-
     merged = dict(prefs)
-    merged["target_seniorities"] = inferred_sen
-    validated = Preferences.model_validate(merged)
-    db.execute(
-        """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
-           ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
-        (owner_id, Jsonb(validated.model_dump(mode="json"))),
-    )
-    return {"calibrated": True, "target_seniorities": inferred_sen}
+    updated_fields: list[str] = []
+
+    if not prefs.get("target_seniorities"):
+        inferred_sen = infer_seniorities_from_profile(years, prefs.get("target_roles") or [])
+        if inferred_sen:
+            merged["target_seniorities"] = inferred_sen
+            updated_fields.append("target_seniorities")
+
+    if not prefs.get("target_categories"):
+        inferred_cats = infer_categories_from_profile(facts, details, merged.get("target_roles") or [])
+        if inferred_cats:
+            merged["target_categories"] = inferred_cats
+            updated_fields.append("target_categories")
+
+    if updated_fields:
+        validated = Preferences.model_validate(merged)
+        db.execute(
+            """INSERT INTO preferences (owner_id, settings) VALUES (%s, %s)
+               ON CONFLICT (owner_id) DO UPDATE SET settings = excluded.settings, updated_at = now()""",
+            (owner_id, Jsonb(validated.model_dump(mode="json"))),
+        )
+
+    if not skills_synced and not updated_fields:
+        return {"calibrated": False, "reason": "already_set"}
+
+    return {
+        "calibrated": True,
+        "skills_synced": skills_synced,
+        "target_seniorities": merged.get("target_seniorities", []),
+        "target_categories": merged.get("target_categories", []),
+    }
 
 
 def record_implicit_interest(db, owner_id: int, job_id: int) -> None:
@@ -205,7 +297,8 @@ def sync_owner_pipeline_background(owner_id: int, *, full_rebuild: bool = False)
     """Run autonomous intent calibration, batch-committed scoring, route evaluation, and paused dry-run recheck."""
     summary: dict[str, Any] = {"owner_id": owner_id, "scored": 0, "rechecked": 0, "approved": 0}
     try:
-        with connect(autocommit=True) as lock_conn:
+        with connect() as lock_conn:
+            lock_conn.autocommit = True
             locked = lock_conn.execute(
                 "SELECT pg_try_advisory_lock(8824100 + %s) AS ok",
                 (int(owner_id),),
@@ -217,9 +310,17 @@ def sync_owner_pipeline_background(owner_id: int, *, full_rebuild: bool = False)
                     cal = auto_calibrate_user_intent(db, owner_id)
                     summary["calibrated"] = cal.get("calibrated", False)
                     inputs = current_inputs(db, owner_id)
+                    has_current = False
+                    if inputs is not None:
+                        has_current = bool(db.execute(
+                            """SELECT 1 FROM job_matches
+                               WHERE profile_revision_id = %s AND preferences_hash = %s AND algorithm = %s LIMIT 1""",
+                            (inputs[0], inputs[3], ALGORITHM),
+                        ).fetchone())
 
                 if inputs is not None:
-                    if full_rebuild:
+                    force_full = full_rebuild or bool(cal.get("calibrated")) or not has_current
+                    if force_full:
                         after_id = 0
                         while True:
                             with connect() as batch_db:

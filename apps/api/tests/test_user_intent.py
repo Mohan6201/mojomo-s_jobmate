@@ -26,6 +26,21 @@ class UserIntentTests(unittest.TestCase):
         self.assertIn("Cloud / DevOps / SRE", cats)
         self.assertLessEqual(len(cats), 2)
 
+    def test_dominant_aws_devops_category_excludes_incidental_security_tie(self):
+        facts = [
+            {"kind": "skill", "value": "AWS"},
+            {"kind": "skill", "value": "AWS IAM"},
+            {"kind": "skill", "value": "Terraform"},
+            {"kind": "skill", "value": "Docker"},
+            {"kind": "skill", "value": "Security Groups"},
+        ]
+        cats = infer_categories_from_profile(
+            facts,
+            {"headline": "AWS DevOps Engineer"},
+            ["AWS DevOps Engineer", "DevOps Engineer", "Cloud Engineer", "Site Reliability Engineer"],
+        )
+        self.assertEqual(cats, ["Cloud / DevOps / SRE"])
+
 
 if __name__ == "__main__":
     unittest.main()

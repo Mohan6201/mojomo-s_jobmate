@@ -114,6 +114,26 @@ class ResumeTests(unittest.TestCase):
         extracted = extract_text("resume.pdf", raw)
         self.assertIn("https://www.linkedin.com/in/mohan6201", extracted)
 
+    def test_extracts_core_technical_skills_with_colon_sublabels_and_parentheticals(self):
+        text = (
+            "MOHANA SRINIVASAN\n"
+            "AWS DevOps Engineer with 4 years of IT experience\n"
+            "CORE TECHNICAL SKILLS\n"
+            "Infrastructure: Windows Server 2019/2022, Linux Administration,\n"
+            "Active Directory\n"
+            "Cloud (AWS): EC2, ECS Fargate, ECR, IAM, Route 53, VPC\n"
+            "DevOps & Automation: Docker, Docker Compose, GitHub Actions, Terraform, Bash, Python\n"
+            "Monitoring & Observability: Prometheus, Grafana, AWS CloudWatch (metrics, logs, alarms)\n"
+            "KEY ACHIEVEMENTS\n"
+            "Built 100+ CodePipeline pipelines."
+        )
+        candidates = extract_candidates(text)
+        skills = [c["value"] for c in candidates if c["kind"] == "skill"]
+        for expected in ("AWS", "EC2", "ECS Fargate", "ECR", "Terraform", "Bash", "Docker Compose", "Linux Administration", "AWS CloudWatch", "Active Directory", "VPC"):
+            self.assertIn(expected, skills)
+        self.assertNotIn("logs", skills)
+        self.assertNotIn("Built 100+ CodePipeline pipelines.", skills)
+
 
 if __name__ == "__main__":
     unittest.main()

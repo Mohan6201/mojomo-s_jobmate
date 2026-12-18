@@ -44,8 +44,21 @@ REGION_COUNTRIES = {
     "apac": {"india", "singapore", "australia", "new zealand", "japan", "south korea"},
     "asia": {"india", "singapore", "japan", "south korea"},
 }
+EMEA_COUNTRIES = REGION_COUNTRIES["europe"] | {"united arab emirates", "israel"}
 ANYWHERE_REMOTE = {"remote", "anywhere", "worldwide", "global", "remote anywhere",
                    "remote any location", "any location"}
+TITLE_REGION_RE = re.compile(
+    r"(?:^|[\s,(\[/\-–—])(?:(EMEA|LATAM|APAC|EU|UK|USA|US)|"
+    r"(Europe|North America|Americas|United States|United Kingdom|Canada|Australia|Germany|France|Poland|Ireland|Netherlands|Spain|India))(?=$|[\s,)\]/\-–—])"
+)
+HQ_REMOTE_RE = re.compile(r"^Headquarters:\s*([^\n]+)", re.IGNORECASE | re.MULTILINE)
+RESIDENCY_LOCK_RE = re.compile(
+    r"(?:must\s+(?:permanently\s+|currently\s+)?reside\s+in|"
+    r"(?:candidates|applicants|you)\s+must\s+be\s+(?:located|based|living|residing)\s+in|"
+    r"(?:only\s+open|restricted)\s+to\s+(?:candidates|applicants|residents)\s+(?:in|of)|"
+    r"open\s+to\s+residents\s+of)\s+([^\n.;]{2,60})",
+    re.IGNORECASE,
+)
 
 
 def is_anywhere_remote(value: str) -> bool:
@@ -80,8 +93,35 @@ def regional_countries_of(raw_value, place):
         if includes(place, region):
             return members
     if ONLY_LOCK.search(raw_value or "") and includes(place, "emea"):
-        return REGION_COUNTRIES["europe"] | {"united arab emirates", "israel"}
+        return EMEA_COUNTRIES
     return set()
+
+
+def _countries_in_span(raw_span: str) -> set[str]:
+    place = location_key(raw_span or "")
+    if not place:
+        return set()
+    countries = regional_countries_of(raw_span, place)
+    if countries:
+        return countries
+    if includes(place, "emea"):
+        return EMEA_COUNTRIES
+    return set()
+
+
+def title_or_desc_restricted_countries(title: str = "", description: str = "") -> set[str]:
+    locked: set[str] = set()
+    for m in TITLE_REGION_RE.finditer(title or ""):
+        token = (m.group(1) or m.group(2) or "").strip()
+        locked.update(_countries_in_span(token))
+    head = (description or "")[:2500]
+    for m in HQ_REMOTE_RE.finditer(head):
+        hq_line = m.group(1)
+        if re.search(r"\bremote\b", hq_line, re.IGNORECASE) and not is_anywhere_remote(hq_line):
+            locked.update(_countries_in_span(hq_line))
+    for m in RESIDENCY_LOCK_RE.finditer(head):
+        locked.update(_countries_in_span(m.group(1)))
+    return locked
 
 
 def without_countries(place, countries):
@@ -116,7 +156,7 @@ def compare_location(offered, desired, workplace):
     return False
 
 
-def geography_match(offered, requested, workplace, *, allowed_countries=None):
+def geography_match(offered, requested, workplace, *, allowed_countries=None, title="", description=""):
     choices = []
     preferred_countries = set(allowed_countries or ())
     if not preferred_countries:
@@ -126,6 +166,10 @@ def geography_match(offered, requested, workplace, *, allowed_countries=None):
 
     offered_pairs = [(val, location_key(val)) for val in offered]
     explicit_offered_countries = {c for val, place in offered_pairs for c in regional_countries_of(val, place)}
+    if not explicit_offered_countries and preferred_countries and (title or description):
+        inferred_locked = title_or_desc_restricted_countries(title, description)
+        if inferred_locked and inferred_locked.isdisjoint(preferred_countries):
+            return False
 
     for raw_choice in requested:
         if is_anywhere_remote(raw_choice) and workplace == "remote":

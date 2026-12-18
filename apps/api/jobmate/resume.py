@@ -13,8 +13,14 @@ WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 HEADINGS = {
     "skills": "skill", "technical skills": "skill", "core skills": "skill",
-    "skills & tools": "skill", "skills and tools": "skill", "core competencies": "skill",
-    "technical proficiencies": "skill", "tools & technologies": "skill", "technologies": "skill",
+    "core technical skills": "skill", "technical competencies": "skill",
+    "technical expertise": "skill", "key skills": "skill",
+    "tech stack": "skill", "technical stack": "skill",
+    "skills & tools": "skill", "skills and tools": "skill",
+    "skills & competencies": "skill", "skills and competencies": "skill",
+    "core competencies": "skill", "technical proficiencies": "skill",
+    "tools & technologies": "skill", "tools and technologies": "skill",
+    "technologies": "skill", "cloud & devops skills": "skill",
     "work experience": "experience", "professional experience": "experience",
     "employment": "experience", "employment history": "experience",
     "work history": "experience", "career history": "experience",
@@ -22,6 +28,7 @@ HEADINGS = {
     "academic background": "education",
     "summary": None, "professional summary": None, "certifications": None,
     "projects": None, "interests": None, "achievements": None,
+    "key achievements": None, "key strengths": None,
     "personal details": None, "contact": None, "links": None,
 }
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
@@ -170,6 +177,46 @@ def is_likely_name(line: str) -> bool:
     return all(re.fullmatch(r"[A-Za-z][A-Za-z'.-]{0,24}", word) for word in words)
 
 
+def _split_skill_line(line: str) -> list[str]:
+    """Parse one line inside a Skills section, handling 'Category (Tag): a, b (c, d)' cleanly."""
+    items: list[str] = []
+    header, colon, remainder = line.partition(":")
+    if colon and remainder.strip() and len(header.strip()) <= 45 and "http" not in header.casefold():
+        for tag in re.findall(r"\(([^()]{2,24})\)", header):
+            for part in re.split(r"[,;/]+", tag):
+                clean_tag = part.strip(" -–*\t")
+                if clean_tag:
+                    items.append(clean_tag)
+        line = remainder.strip()
+
+    # Split on delimiters outside parentheses so 'CloudWatch (metrics, logs, alarms)' stays intact.
+    chunks: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in line:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        if depth == 0 and ch in ",;|•●":
+            chunks.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        chunks.append("".join(buf))
+
+    for raw_item in chunks:
+        clean = raw_item.strip(" -–*\t")
+        if not clean:
+            continue
+        # Strip multi-word explanatory parenthetical notes like '(metrics, logs, alarms)' while keeping short acronyms like '(SSRS)'.
+        clean = re.sub(r"\s*\([^()]*,[^()]*\)\s*$", "", clean).strip()
+        if clean:
+            items.append(clean)
+    return items
+
+
 def should_merge_continuation(previous: dict | None, kind: str, line: str) -> bool:
     if not previous or previous["kind"] != kind:
         return False
@@ -242,8 +289,8 @@ def extract_candidates(text: str) -> list[dict]:
                     add("phone", match[0], line_number, raw.strip())
         if section == "skill":
             last_block = None
-            for skill in re.split(r"[,;|•●]+", line):
-                add("skill", skill.strip(" -–*\t"), line_number, raw.strip())
+            for skill in _split_skill_line(line):
+                add("skill", skill, line_number, raw.strip())
         elif section in {"education", "experience"}:
             cleaned = BULLET_START.sub("", line).strip("•● \t")
             if cleaned and should_merge_continuation(last_block, section, line):
